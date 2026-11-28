@@ -1,79 +1,135 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 French Touch Factory / ITHACA
-// Sort worker: exact back-to-front order of the gaussians visible at time t or a little later (inside their sequence
-// window, opacity ≥ 1/255, in front of the camera), 16-bit counting sort on view depth at t. Never blocks rendering:
-// the renderer keeps drawing with the last order received, for the next frames, while gaussians keep fading in;
-// those visible up to `ahead` later are therefore kept too (the shader still culls at the exact time).
-// 0.4.0: { type: "drop" } (or "add" with drop: [...]) hands over arrays already copied to the GPU only to be released
-// here, off the display thread (freeing ≈ 300 MB there took 20 to 50 ms: one missed screen frame); sort answers carry the
-// request number (req).
-import { screwCentre } from "../format/trgz.js";
+// Sort worker: back-to-front order of the gaussians visible at time t or a little later (sortCore.js). Never blocks
+// rendering: the renderer keeps drawing with the last order received while the next one is computed.
+//   { type: "add", id, count, pos, vel, opa, mot, trigs, drop?, chunk? }   { type: "remove", id }   { type: "drop" }
+//   { type: "sort", id, req, time, ahead, view (16 floats, model → view), near?, cone?, helpers? }
+//     → { type: "sorted", id, req, order (Float32Array), visible, ms, helpers, msOwn?, msHelpers?, msOrder? }
+//     or { type: "error", id, req, message, lost? }
+//   { type: "helpers", ports }: ports to the helper threads (MessageChannel), replaced between two sorts.
+// 0.4.0: "drop" (or "add" with drop: [...]) hands over arrays already copied to the GPU only to be released here, off the
+// display thread.
+// 0.5.0 (sort on several cores, as the ITHACA site viewer 20261127h): a set of 200 000 gaussians or more added with
+// `chunk` is cut once, here, into 24 chunks (copied array by array: memory peak of one array). At each sort the chunks are
+// LENT to the h helpers asked for (transferred without copy with their work arrays) and come back with their parts: the
+// helpers keep nothing between two sorts, h may change from one sort to the next, the memory stays that of one thread,
+// and the order is the same as on one thread (parts put end to end in chunk order, common bounds, one counting sort). A
+// helper that does not answer within 5 s: its chunks are lost, the set is reported lost (the player reloads it).
+// No SharedArrayBuffer (pages are often not cross-origin isolated).
+import { visibleDepths, order, SET_ARRAYS, WORK_ARRAYS, SET_STRIDES } from "./sortCore.js";
 
+const CHUNK_MIN = 200000, CHUNKS = 24, MUTE_MS = 5000;
 const sets = new Map();
-const MIN_ALPHA = 1 / 255, BUCKETS = 65536;
-const counts = new Uint32Array(BUCKETS);
+let ports = [], nextPorts = null, pending = null, gen = 0, setGen = 0;
+
+/** Chunks [{ base, s }] copied array by array (memory peak: one array). */
+function cut(s) {
+  const n = s.n, bounds = Array.from({ length: CHUNKS + 1 }, (_, j) => Math.round((n * j) / CHUNKS));
+  const chunks = Array.from({ length: CHUNKS }, (_, j) => ({ base: bounds[j], s: { n: bounds[j + 1] - bounds[j], trigs: s.trigs, _w: null } }));
+  for (const name of SET_ARRAYS) {
+    const v = s[name], st = SET_STRIDES[name];
+    for (let j = 0; j < CHUNKS; j++) chunks[j].s[name] = v ? v.slice(bounds[j] * st, bounds[j + 1] * st) : null;
+    s[name] = null;                                           // whole array released before the next one
+  }
+  s.chunks = chunks;
+}
+
+const buffersOf = (c) => {
+  const l = [];
+  for (const name of SET_ARRAYS) if (c.s[name]) l.push(c.s[name].buffer);
+  if (c.s._w) for (const k of WORK_ARRAYS) l.push(c.s._w[k].buffer);
+  return l;
+};
+
+function setPorts(p) {
+  if (pending) { nextPorts = p; return; }                     // a sort in progress: after it
+  for (const old of ports) if (!p.includes(old)) try { old.close(); } catch (e) { /* closed */ }
+  ports = p;
+  ports.forEach((port) => { port.onmessage = ({ data: r }) => fromHelper(r); });
+}
+
+function finish() {
+  const a = pending;
+  pending = null;
+  clearTimeout(a.timer);
+  if (nextPorts) { const p = nextPorts; nextPorts = null; setPorts(p); }
+  return a;
+}
+
+function fromHelper(r) {
+  const a = pending;
+  if (!a || r.gen !== a.gen) return;                          // answer of an earlier sort
+  const s = sets.get(a.id);
+  if (s && s.gen === a.setGen) for (const x of r.chunks) s.chunks[x.j] = { base: x.base, s: x.s };   // chunks given back
+  if (r.error) a.error = r.error;
+  for (const p of r.parts || []) a.parts[p.j] = p;
+  a.msHelpers = Math.max(a.msHelpers, r.ms || 0);
+  if (--a.left > 0) return;
+  finish();
+  if (a.error) { self.postMessage({ type: "error", id: a.id, req: a.req, message: "helper: " + a.error }); return; }
+  if (!s || s.gen !== a.setGen) {                            // removed meanwhile: the player must not wait for it
+    self.postMessage({ type: "error", id: a.id, req: a.req, message: "set removed" });
+    return;
+  }
+  const t = performance.now(), out = order(a.parts);
+  self.postMessage({ type: "sorted", id: a.id, req: a.req, order: out, visible: out.length, ms: performance.now() - a.t0,
+                     msOrder: performance.now() - t, msHelpers: a.msHelpers, msOwn: a.msOwn, helpers: a.h }, [out.buffer]);
+}
+
+function sortChunks(s, m) {
+  const h = Math.max(0, Math.min(m.helpers || 0, ports.length)), T = h + 1, t0 = performance.now();
+  const q = { time: m.time, ahead: m.ahead || 0, view: m.view, near: m.near ?? 1e-3, cone: m.cone || null };
+  pending = { id: m.id, req: m.req, gen: ++gen, setGen: s.gen, h, parts: new Array(CHUNKS), left: h, t0, msHelpers: 0, msOwn: 0, error: null };
+  for (let t = 1; t < T; t++) {
+    const from = Math.floor((CHUNKS * t) / T), to = Math.floor((CHUNKS * (t + 1)) / T), send = [], list = [];
+    for (let j = from; j < to; j++) { const c = s.chunks[j]; list.push({ j, base: c.base, s: c.s }); send.push(...buffersOf(c)); s.chunks[j] = null; }
+    ports[t - 1].postMessage({ type: "compute", gen: pending.gen, chunks: list, ...q }, send);
+  }
+  if (h) {
+    const g = pending.gen;
+    pending.timer = setTimeout(() => {                        // a mute helper: its chunks are lost, the set is reloaded
+      if (pending?.gen !== g) return;
+      const a = finish(), st = sets.get(a.id);
+      if (st && st.gen === a.setGen) st.lost = true;
+      self.postMessage({ type: "error", id: a.id, req: a.req, message: "helper not answering", lost: true });
+    }, MUTE_MS);
+  }
+  for (let j = 0, to = Math.floor(CHUNKS / T); j < to; j++) {
+    const c = s.chunks[j], r = visibleDepths(c.s, q.time, q.ahead, q.view, q.near, q.cone);
+    pending.parts[j] = { k: r.k, idx: r.idx, depth: r.depth, dMin: r.dMin, dMax: r.dMax, base: c.base };
+  }
+  pending.msOwn = performance.now() - t0;
+  if (!h) {
+    const a = finish(), out = order(a.parts);
+    self.postMessage({ type: "sorted", id: m.id, req: m.req, order: out, visible: out.length, ms: performance.now() - t0, helpers: 0 }, [out.buffer]);
+  }
+}
 
 self.onmessage = ({ data: m }) => {
-  if (m.type === "add") {
-    const n = m.count;
-    sets.set(m.id, { n, pos: m.pos, vel: m.vel, opa: m.opa, mot: m.mot || null, trigs: m.trigs || null,
-                     depth: new Float32Array(n), vis: new Uint32Array(n), keys: null });
-  } else if (m.type === "remove") sets.delete(m.id);
-  else if (m.type === "drop") { /* transferred buffers released with this message */ }
-  else if (m.type === "sort") {
-    const s = sets.get(m.id);
-    if (!s) return;
-    const t0 = performance.now();
-    const { n, pos, vel, opa, depth, vis } = s, t = m.time, t2 = m.time + (m.ahead || 0), [a, b, c, d] = m.row;   // view z = a·x + b·y + c·z + d
-    let k = 0;
-    if (s.trigs) {                                            // HD 4DGS: screw motion (format/trgz.js), soft temporal cut
-      const { tScale, cut } = s.trigs, mot = s.mot, x = [0, 0, 0], ctr = [0, 0, 0];
-      const w = (i, tt) => {
-        const sg = mot[i * 22 + 3], dd = (tt - pos[i * 4 + 3]) * tScale;
-        let gm = Math.exp(-0.5 * (dd / sg) * (dd / sg));
-        if (cut > 0) gm = Math.max((gm - cut) / (1 - cut), 0);
-        return opa[i * 3] * gm;
-      };
-      for (let i = 0; i < n; i++) {
-        const o3 = i * 3, p = i * 4, w0 = opa[o3 + 1], w1 = opa[o3 + 2];
-        const now = t >= w0 && t < w1 && w(i, t) >= MIN_ALPHA;
-        if (!now && (t2 < w0 || t2 >= w1 || w(i, t2) < MIN_ALPHA)) continue;
-        x[0] = pos[p]; x[1] = pos[p + 1]; x[2] = pos[p + 2];
-        screwCentre(x, mot.subarray(i * 22, i * 22 + 22), (t - pos[p + 3]) * tScale, ctr);
-        const z = a * ctr[0] + b * ctr[1] + c * ctr[2] + d;
-        if (z > -1e-3) continue;
-        vis[k] = i; depth[k] = -z; k++;
-      }
-    } else for (let i = 0; i < n; i++) {
-      const o3 = i * 3, p = i * 4, w0 = opa[o3 + 1], w1 = opa[o3 + 2], dt = t - pos[p + 3];
-      const now = t >= w0 && t < w1 && opa[o3] * Math.exp(-0.5 * (dt / vel[p + 3]) ** 2) >= MIN_ALPHA;
-      if (!now) {
-        const dt2 = t2 - pos[p + 3];
-        if (t2 < w0 || t2 >= w1 || opa[o3] * Math.exp(-0.5 * (dt2 / vel[p + 3]) ** 2) < MIN_ALPHA) continue;
-      }
-      const z = a * (pos[p] + vel[p] * dt) + b * (pos[p + 1] + vel[p + 1] * dt) + c * (pos[p + 2] + vel[p + 2] * dt) + d;
-      if (z > -1e-3) continue;                                  // behind the camera (three.js looks down −z)
-      const dist = -z;                                         // distance along the view axis (> 0)
-      vis[k] = i; depth[k] = dist; k++;
+  try {
+    if (m.type === "helpers") { setPorts(m.ports || []); return; }
+    if (m.type === "add") {
+      const s = { n: m.count, pos: m.pos, vel: m.vel, opa: m.opa, mot: m.mot || null, trigs: m.trigs || null, _w: null, chunks: null, gen: ++setGen };
+      if (m.chunk && s.n >= CHUNK_MIN) cut(s);
+      sets.set(m.id, s);
+      return;
     }
-    // exact back-to-front order: LSD radix sort, two 16-bit passes over the float bits of the distance (positive
-    // floats sort like their bit patterns); farthest first. ≈ 2 counting passes, exact to float precision.
-    const order = new Float32Array(k);
-    if (k > 0) {
-      const keys = s.keys && s.keys.length >= k ? s.keys : (s.keys = new Uint32Array(n));
-      const tmpI = s.tmpI && s.tmpI.length >= k ? s.tmpI : (s.tmpI = new Uint32Array(n));
-      const tmpK = s.tmpK && s.tmpK.length >= k ? s.tmpK : (s.tmpK = new Uint32Array(n));
-      const df = depth, du = s.depthBits || (s.depthBits = new Uint32Array(df.buffer));
-      for (let j = 0; j < k; j++) keys[j] = 0xffffffff - du[j];        // descending distance
-      counts.fill(0);
-      for (let j = 0; j < k; j++) counts[keys[j] & 0xffff]++;
-      for (let q = 1; q < BUCKETS; q++) counts[q] += counts[q - 1];
-      for (let j = k - 1; j >= 0; j--) { const d = --counts[keys[j] & 0xffff]; tmpI[d] = vis[j]; tmpK[d] = keys[j]; }
-      counts.fill(0);
-      for (let j = 0; j < k; j++) counts[tmpK[j] >>> 16]++;
-      for (let q = 1; q < BUCKETS; q++) counts[q] += counts[q - 1];
-      for (let j = k - 1; j >= 0; j--) order[--counts[tmpK[j] >>> 16]] = tmpI[j];
+    if (m.type === "remove") { sets.delete(m.id); return; }
+    if (m.type === "drop") return;                             // transferred buffers released with this message
+    if (m.type === "sort") {
+      const s = sets.get(m.id);
+      if (!s) { self.postMessage({ type: "error", id: m.id, req: m.req, message: "no such set" }); return; }
+      if (pending) throw new Error("a sort is already in progress");
+      if (s.chunks) {
+        if (s.lost || s.chunks.some((x) => !x)) throw Object.assign(new Error("chunks missing"), { lost: true });
+        sortChunks(s, m);
+        return;
+      }
+      const t0 = performance.now(), r = visibleDepths(s, m.time, m.ahead || 0, m.view, m.near ?? 1e-3, m.cone || null);
+      const out = order([r]);
+      self.postMessage({ type: "sorted", id: m.id, req: m.req, order: out, visible: out.length, ms: performance.now() - t0, helpers: 0 }, [out.buffer]);
     }
-    self.postMessage({ id: m.id, req: m.req, order, visible: k, ms: performance.now() - t0 }, [order.buffer]);
+  } catch (e) {
+    self.postMessage({ type: "error", id: m && m.id, req: m && m.req, message: String((e && e.message) || e), lost: !!(e && e.lost) });
   }
 };

@@ -23,19 +23,36 @@
 //   - sound clock: time never goes back, output timestamp of the audio context when there is one, soft catch-up (±25 %)
 //     up to 1 s of drift; hard jump only at start, loop, pause / seek or beyond 1 s;
 //   - light mode (phones and headsets by default): colours up to SH degree 1, streams above neither decompressed nor decoded.
+// 0.5.0 (ported from the ITHACA site viewer 20261127h, same engine, MIT):
+//   - the performer is never erased: when the next sequence is missing, the last frame of the one shown is held (time and
+//     sound paused, playing speed unchanged), also at the loop;
+//   - no time jump when an immersive session opens (or the tab comes back): beyond 0.75 s without a frame the sound is cut
+//     and resumes from the frame shown;
+//   - global memory budget at all times: capacity recomputed on the real weight of each sequence (GPU textures + copy kept
+//     by the sort + sequences in flight), a decode starts only when its room fits in the budget, decodes bounded for heavy
+//     sequences on phones; a budget of its own in immersive sessions on phones (xrMemoryBudgetMB);
+//   - end of loop: the first sequences stay in memory (no reload at the loop);
+//   - start according to the real preparation rate (startWhen);
+//   - faster sort (one 16-bit counting pass, centres inline and kept at the same instant, sort skipped while the camera
+//     barely moves, camera cone in immersive sessions) on several cores (helpers lent chunks of the sequences, number of
+//     helpers tuned continuously on the measured sort time, decodes first: sortChoice.js).
 import * as THREE from "three";
 import { SplatMesh } from "./render/SplatMesh.js";
 import { open4dgs, fetchRange, is4dgs } from "./format/container4dgs.js";
 import { packedBuffers, packedBytes } from "./format/junction.js";
 import { retainPool, releasePool, emptyReserve } from "./render/gpuTextures.js";
-import { isMobile, decoderCount, memoryBudgetMB } from "./device.js";
+import { isMobile, isHeadset, decoderCount, memoryBudgetMB, sortHelperCount, xrMemoryBudgetMB } from "./device.js";
+import { createSortChoice } from "./sortChoice.js";
+import { WORK_BYTES } from "./workers/sortCore.js";
 import { ITHACA_SERVER, shareToken, resolveShare } from "./ithaca.js";
 
 const SOUND_ORDER = ["audio/mp4", "audio/mpeg", "audio/ogg", "audio/wav", "audio/aac"];
-const AHEAD_S = 1.0;            // the next sequence (or junction) is pre-sorted this long before its first frame
+const AHEAD_S = 1.5;            // the next sequence (or junction) is pre-sorted this long before its first frame (or 4 sorts)
 const MB = 1e6;
 const PENDING_MAX = 1500 * MB;  // desktop: decoded data waiting for the GPU (beyond 2 decodes in parallel)
-const UPLOAD_TARGET_MS = 4;     // GPU upload per frame
+const HELPER_MB = 12;           // memory of one sort helper thread (JavaScript engine included; chunks lent are no copies)
+const HEAVY = 150 * MB;         // phones: sequences heavier than this decoded 2 at a time, 1 waiting for the GPU at most
+const WIDEN = (10 * Math.PI) / 180;   // camera cone widened by 10° each side (one order serves ≈ 2.5 sort durations)
 const auto = (v) => v === undefined || v === null || v === "auto";
 
 /** Browsers refuse a worker script from another origin (player loaded from a CDN): a same-origin stub (blob) then
@@ -55,13 +72,22 @@ function framingRotation([ax, ay, az]) {
 export class Ithaca4DGS extends THREE.Object3D {
   constructor({ src, autoplay = true, loop = true, listener = null, fps = 30, applyFraming = true, fetchFn,
                 server = ITHACA_SERVER, frames = null, format = null, crossfade = "auto", light = "auto", decoders = "auto",
-                memoryBudgetMB: budget = "auto" } = {}) {
+                memoryBudgetMB: budget = "auto", xrMemoryBudgetMB: xrBudget = "auto", sortHelpers = "auto",
+                startWhen = "auto", cullOutsideView = "auto", keepFirstSequences = "auto" } = {}) {
     super();
     this._mobile = isMobile();
+    this._headset = isHeadset();
     // light mode (phones, headsets): colours up to SH degree 1, no gaussian removed
     this.light = auto(light) ? this._mobile : !!light;
     this._budgetOption = auto(budget) ? null : Math.max(100, Number(budget) || 0);
     this._decoderCount = auto(decoders) ? decoderCount(this._mobile) : Math.max(1, Math.floor(Number(decoders)) || 1);
+    // 0.5.0
+    this._xrBudgetOption = auto(xrBudget) ? null : Math.max(100, Number(xrBudget) || 0);
+    this._helpersMax = auto(sortHelpers) ? sortHelperCount() : sortHelpers === true ? sortHelperCount()
+                     : Math.max(0, Math.min(16, Math.floor(Number(sortHelpers)) || 0));
+    this.startWhen = ["first", "full"].includes(startWhen) ? startWhen : "auto";
+    this.cullOutsideView = auto(cullOutsideView) ? "auto" : !!cullOutsideView;
+    this._keepFirstOption = auto(keepFirstSequences) ? null : Math.max(0, Math.floor(Number(keepFirstSequences)) || 0);
     this.server = server;               // ITHACA site that resolves share links
     this.share = null;                  // description of the ITHACA share being played (share links only)
     this.type = "Ithaca4DGS";
@@ -89,11 +115,31 @@ export class Ithaca4DGS extends THREE.Object3D {
     this._lastNow = 0;
     this._abort = new AbortController();
     this._req = 0;
-    this._sorting = false;
+    this._sorting = null;               // sort in progress: { entry, t0, view, t, ahead, cone, counted }
     // timings (ms): last sort and decode in the workers, main-thread time of the last frame
     this.stats = { sortMs: 0, sortsPerSecond: 0, decodeMs: 0, packMs: 0, fetchMs: 0, mainMs: 0, visible: 0, gaussians: 0,
                    uploadMB: 0, uploadMs: 0, forcedUploads: 0, hardSyncs: 0, softSyncFrames: 0, junctions: 0,
-                   decoders: this._decoderCount, capacity: 0, sequenceMB: 0, light: this.light };
+                   decoders: this._decoderCount, capacity: 0, sequenceMB: 0, light: this.light,
+                   // 0.5.0
+                   sortsSkipped: 0, heldFrames: 0, sortHelpers: 0, sortHelpersMax: this._helpersMax, memoryMB: 0,
+                   budgetMB: 0, keptFirst: 0, startReason: null, soundCuts: 0 };
+    this._sortDur = 0.15;               // sort round trip (s, moving average)
+    this._started = false;              // playback started once (start rule, helper ceiling)
+    this._startPending = false;         // autoplay waiting for its start rule (startWhen)
+    this._xr = false;                   // inside an immersive session (renderer.xr.isPresenting)
+    this._xrTight = false;              // … with a budget of its own (phones and tablets, or xrMemoryBudgetMB given)
+    this._texBytes = 0;                 // weights of the heaviest sequence of this video: GPU textures,
+    this._sortBytes = 0;                //   copy kept by the sort worker (sort arrays + work arrays),
+    this._rawBytes = 0;                 //   compressed file
+    this._gpuCap = Infinity;            // capacity bound after a GPU out-of-memory
+    this._load0 = 0;                    // start of the first fetch, and the loads measured since (start rule)
+    this._loadMeasure = null;
+    this._readyBytes = 0;
+    this._readyCount = 0;
+    this._heldAt = -Infinity;           // last held frame (helper ceiling)
+    this._ceiling = { h: this._helpersMax, reason: "time" };
+    this._fullSince = 0;
+    this._ceilingRaised = 0;
     this._sortCount = 0;
     this._sortWindow = performance.now();
     this._capacity = 0;                 // sequences kept loaded (memory budget), known once one is decoded
@@ -101,6 +147,7 @@ export class Ithaca4DGS extends THREE.Object3D {
     this._gen = 0;                      // generation of each decoded sequence (junction worker)
     this._msPerMB = this._mobile ? 0.4 : 0.1;       // measured cost of the GPU upload (moving average)
     this._frameDur = 1 / 60;
+    this._gapDur = 1 / 60;              // real duration between two frames (uncapped, sound cut threshold)
 
     // ITHACA renders are in the OpenCV frame (x right, y down, z forward); the framed scene has its floor at y = 0.
     // three.js is y up: a 180° rotation about Z (a true rotation, no mirror) stands the video up, its front towards +z
@@ -128,6 +175,11 @@ export class Ithaca4DGS extends THREE.Object3D {
     this._pending = new Map();
     this._nextId = 1;
     this._sorter.onmessage = ({ data }) => this._onSorted(data);
+    // sort helpers (0.5.0): opened on demand, number tuned on the measured sort time
+    this._helpers = [];
+    this._wantedHelpers = this._helpersMax;
+    this._choice = createSortChoice({ hMax: this._helpersMax, release: (h) => { this._wantedHelpers = h; },
+                                      ceiling: () => this._ceiling, waits: () => this.stats.heldFrames });
 
     // a load cancelled by dispose() (AbortError) is not an error of the video
     if (src) this.load(src, { frames, format }).catch((error) => { if (error?.name !== "AbortError") this._fail(error); });
@@ -141,12 +193,15 @@ export class Ithaca4DGS extends THREE.Object3D {
   }
 
   play() {
+    this._startPending = false;
+    this._started = true;
     this.playing = true;
     this._lastNow = 0;
     this._syncSound(true);
   }
 
   pause() {
+    this._startPending = false;
     this.playing = false;
     if (this._sound) this._sound.el.pause();
   }
@@ -295,10 +350,13 @@ export class Ithaca4DGS extends THREE.Object3D {
     let e = this._entries.get(k);
     if (e) return e.promise;
     e = { key: k, kind: "seq", state: "loading", downloading: true, handle: null, id: this._setIds++ };
+    if (!this._load0) this._load0 = performance.now();
     e.promise = (async () => {
       const tf = performance.now();
       const bytes = await this._fetchSequence(this.sequences[k]);
       e.downloading = false;
+      e.raw = bytes.byteLength;                       // compressed size (memory while decoding, start rule)
+      this._rawBytes = Math.max(this._rawBytes, e.raw);
       this.stats.fetchMs = performance.now() - tf;
       if (this._entries.get(k) !== e) return null;    // evicted meanwhile
       const sq = this.sequences[k];
@@ -327,11 +385,9 @@ export class Ithaca4DGS extends THREE.Object3D {
         this._time = w.first / this.fps;
       }
       if (k === 0 || !this._framed) this._frame(packed.bounds);
-      // memory of a loaded sequence: GPU textures and sort data, twice with transitions (junction models)
-      const one = packedBytes(packed), bytesSeq = one * (this._zones.length ? 2 : 1);
-      this._oneBytes = Math.max(this._oneBytes || 0, one);
-      this._seqBytes = Math.max(this._seqBytes || 0, bytesSeq);
-      this.stats.sequenceMB = Math.round(this._seqBytes / MB);
+      // real weights (0.5.0): GPU textures, copy kept by the sort worker (sort arrays + its work arrays); the capacity is
+      // recomputed on the heaviest sequence seen, in flight included
+      this._weigh(e, packed);
       e.gen = ++this._gen;
       if (r.left || r.right) this._sendSides(k, e.gen, r.left, r.right);
       e.sort = packed.sort;
@@ -341,7 +397,7 @@ export class Ithaca4DGS extends THREE.Object3D {
       return e;
     })().catch((error) => {
       if (this._entries.get(k) === e) this._entries.delete(k);
-      if (error.name !== "AbortError") this._fail(error);
+      if (error.name !== "AbortError" && !this._disposed) this._fail(error);
       return null;
     });
     this._entries.set(k, e);
@@ -375,8 +431,11 @@ export class Ithaca4DGS extends THREE.Object3D {
     const key = "j" + r.a, A = this._entries.get(r.a), B = this._entries.get(r.a + 1);
     if (this._disposed || this._entries.has(key) || !A || !B || A.gen !== r.genA || B.gen !== r.genB) return this._drop([r.packed]);
     const p = r.packed;
-    this._entries.set(key, { key, kind: "junction", a: r.a, state: "upload", id: this._setIds++, sort: p.sort, count: p.count,
-                             handle: this.mesh.setData(p) });
+    const J = { key, kind: "junction", a: r.a, state: "upload", id: this._setIds++, sort: p.sort, count: p.count,
+                handle: this.mesh.setData(p) };
+    J.bytes = packedBytes(p) + WORK_BYTES * p.count;
+    J.tex = J.handle.bytes;
+    this._entries.set(key, J);
     this.stats.junctions++;
   }
 
@@ -421,31 +480,127 @@ export class Ithaca4DGS extends THREE.Object3D {
     e.state = "released";
   }
 
-  /** Window of sequences kept loaded from k on (in playing order, looping), the junctions between them, and the one being
-      played (kept to the end of its overlap even when its first sequence is gone); loads started in that order. */
-  _feed(k, frame) {
-    const n = this.sequences.length, cap = Math.max(1, this._capacity || 2), win = [];
-    for (let i = 0; i < Math.min(cap, n); i++) {
+  // ── memory budget (0.5.0) ──────────────────────────────────────────────────────────────────────────────────────
+  // Real weights of the heaviest sequence of this video: GPU textures (_texBytes), copy kept by the sort worker
+  // (_sortBytes), compressed file (_rawBytes). Estimate by state: ready: textures + sort copy; on its way to the GPU:
+  // reserved textures + decoded arrays still on this thread (≈ 2 × textures + sort copy); loading: file + decoded arrays;
+  // junction models: their own weight; + the helper threads. A decode starts only when its room fits in the budget; the
+  // capacity (sequences kept) leaves the room of one sequence in flight.
+
+  /** Weights of a decoded sequence; capacity recomputed on the heaviest one. */
+  _weigh(e, packed) {
+    const tex = Object.values(packed.textures || {}).reduce((a, v) => a + (ArrayBuffer.isView(v) ? v.byteLength : 0), 0);
+    e.tex = tex;
+    e.bytes = packedBytes(packed) + WORK_BYTES * packed.count;
+    this._texBytes = Math.max(this._texBytes, tex);
+    this._sortBytes = Math.max(this._sortBytes, e.bytes - tex);
+    this.stats.sequenceMB = Math.round(this._perSeq() / MB);
+    this._recomputeCapacity();
+  }
+
+  /** Bytes of one sequence kept loaded: textures + sort copy, twice with transitions (junction models). */
+  _perSeq() { return (this._texBytes + this._sortBytes) * (this._zones.length ? 2 : 1); }
+
+  _budgetNow() { return this._xrTight ? this._xrBudgetMB : this._budgetMB; }
+
+  _helperBytes() { return HELPER_MB * this._helpersMax * MB; }
+
+  _recomputeCapacity() {
+    if (!this._budgetMB || !this._texBytes) return;
+    const per = this._perSeq(), n = this.sequences.length;
+    // extra room of a sequence in flight over its place once ready (loading or on its way to the GPU, the heavier)
+    const extra = Math.max(0, Math.max(this._rawBytes + this._texBytes + this._sortBytes, 2 * this._texBytes + this._sortBytes) - per);
+    const fit = Math.floor((this._budgetNow() * MB - this._helperBytes() - extra) / Math.max(1, per));
+    this._capacity = Math.max(2, Math.min(n, this._gpuCap, fit));
+    this.stats.capacity = this._capacity;
+    this.stats.budgetMB = this._budgetNow();
+  }
+
+  /** Memory held now by the video (bytes, estimate). */
+  _memoryNow() {
+    let b = this._helperBytes();
+    for (const e of this._entries.values()) {
+      if (e.state === "ready") b += e.bytes || 0;
+      else if (e.state === "upload" || e.state === "finish") b += (e.bytes || 0) + (e.tex || 0);
+      else if (e.state === "loading") b += (e.raw || this._rawBytes) + this._texBytes + this._sortBytes;
+    }
+    return b;
+  }
+
+  /** One more decode: its room in the budget; phones, heavy sequences: 2 decodes and 1 waiting for the GPU at most. */
+  _roomForDecode(loading, uploads) {
+    if (!this._texBytes) return loading < 2;          // weight not known yet: 2 decodes at most (budget never overrun)
+    if (this._mobile && this._texBytes + this._sortBytes > HEAVY && (loading >= 2 || uploads > 1)) return false;
+    // with transitions, the junction model it will make with its neighbour (built later, off this check) is reserved too
+    const jn = this._zones.length ? this._texBytes + this._sortBytes : 0;
+    return this._memoryNow() + this._rawBytes + this._texBytes + this._sortBytes + jn <= this._budgetNow() * MB;
+  }
+
+  /** First sequences kept in memory during the whole playback (end of loop without reload): 2 from 6 places, 1 from 4,
+      none below nor when the whole video fits in memory (option keepFirstSequences). */
+  _keptFirst() {
+    const n = this.sequences.length, cap = Math.max(1, this._capacity || 2);
+    if (!this.loop || n <= cap) return 0;
+    if (this._keepFirstOption !== null) return Math.min(this._keepFirstOption, Math.max(0, cap - 2));
+    return cap >= 6 ? 2 : cap >= 4 ? 1 : 0;
+  }
+
+  /** Window of sequences kept loaded from k on, in playing order (looping), the first ones kept included. */
+  _window(k) {
+    const n = this.sequences.length, cap = Math.min(Math.max(1, this._capacity || 2), n), p = this._keptFirst(), r = [];
+    for (let i = 0; i < n && r.length < cap; i++) {
       let j = k + i;
       if (j >= n) { if (!this.loop) break; j %= n; }
-      if (!win.includes(j)) win.push(j);
+      if (r.includes(j)) continue;
+      let rest = 0;                                    // first ones kept not met yet
+      for (let g = 0; g < p; g++) if (g !== j && !r.includes(g)) rest++;
+      if (j < p || r.length + 1 + rest <= cap) r.push(j);
     }
-    const keep = new Set(win);
+    for (let g = 0; g < p && r.length < cap; g++) if (!r.includes(g)) r.push(g);
+    return r;
+  }
+
+  /** Window brought to m sequences: the farthest leave first, never the first one nor the first ones kept. */
+  _shorten(win, m) {
+    const r = win.slice(), p = this._keptFirst();
+    for (let j = r.length - 1; r.length > m && j > 0; j--) if (r[j] >= p) r.splice(j, 1);
+    return r.length > m ? r.slice(0, m) : r;
+  }
+
+  /** Sequence held on screen (0.5.0): the one shown, ready and sorted, while the one wanted is not drawable; -1: none. */
+  _held(win) {
+    const a = this._active, e = a >= 0 ? this._entries.get(a) : null;
+    return e && e.kind === "seq" && e.state === "ready" && e.order && !win.includes(a) ? a : -1;
+  }
+
+  /** Window of sequences kept loaded from k on, the junctions between them, the one held on screen and the junction being
+      played (kept to the end of its overlap even when its first sequence is gone); loads started in playing order. */
+  _feed(k, frame) {
+    const win = this._window(k), held = this._held(win), cap = Math.max(1, this._capacity || 2);
+    // phones: while a sequence is held, no new load beyond capacity − 1; in immersive sessions the farthest one is even
+    // released (strict budget), else kept (no decode lost). Computers: the held one is added for the time of the wait.
+    const wanted = held >= 0 && (this._mobile || this._xrTight) ? this._shorten(win, Math.max(1, cap - 1)) : win;
+    const keep = new Set(held >= 0 ? [held, ...(this._xrTight ? wanted : win)] : win);
     for (const z of this._zones) {
       if (keep.has(z.a) && keep.has(z.a + 1)) keep.add("j" + z.a);
       else if (keep.has(z.a + 1) && frame >= z.start && frame < z.end + 1) keep.add("j" + z.a);   // crossfade in progress
     }
     this._evict(keep);
-    // one download at a time (bandwidth to the earliest needed), up to `decoders` sequences being decoded; on desktop
-    // beyond 2, only while what waits for the GPU stays under PENDING_MAX
-    let loading = 0, downloading = false, pending = 0;
+    this.stats.keptFirst = this._keptFirst();
+    // one download at a time (bandwidth to the earliest needed), up to `decoders` sequences being decoded (2 in immersive
+    // sessions on phones), each only when its room fits in the budget; desktop beyond 2: only while what waits for the
+    // GPU stays under PENDING_MAX; phones: only while at most one sequence waits for the GPU
+    let loading = 0, downloading = false, pending = 0, uploads = 0;
     for (const e of this._entries.values()) {
       if (e.state === "loading") { loading++; downloading ||= e.downloading; }
       if (e.handle) pending += e.handle.remaining;
+      if (e.kind === "seq" && (e.state === "upload" || e.state === "finish")) uploads++;
     }
-    if (downloading || loading >= this._decoderCount) return;
-    if (!this._mobile && loading >= 2 && pending + (loading + 1) * (this._oneBytes || 0) > PENDING_MAX) return;
-    const next = win.find((j) => !this._entries.has(j));
+    const decodesMax = this._xrTight ? Math.min(2, this._decoderCount) : this._decoderCount;
+    if (downloading || loading >= decodesMax || !this._roomForDecode(loading, uploads)) return;
+    if (this._mobile ? pending > 1.05 * this._texBytes
+                     : loading >= 2 && pending + (loading + 1) * (this._texBytes + this._sortBytes) > PENDING_MAX) return;
+    const next = wanted.find((j) => !this._entries.has(j));
     if (next !== undefined) this._ensure(next);
   }
 
@@ -458,8 +613,10 @@ export class Ithaca4DGS extends THREE.Object3D {
   }
 
   /** GPU uploads of the frame: bands of rows of the entries waiting for the GPU, earliest needed first, within a budget
-      set on the measured cost (≈ 4 ms; desktop 8 to 96 MB, phones 4 to 32 MB), raised up to 3 times when the next
-      needed one might not be ready 0.6 s before its turn (4 times before the start); then one finishing step per frame. */
+      set on the measured cost (4 ms, or 15 % of the frame duration when frames are long: 10 ms at most; desktop 8 to
+      96 MB, phones 4 to 32 MB), raised up to 3 times when the entries waiting might not be ready 0.6 s before their turn
+      (0.5.0: paced on ALL of them, cumulated in the order playback wants them, not on the first one alone; 4 times before
+      the start); then one finishing step per frame. */
   _pump(renderer, k) {
     const list = [];
     for (const e of this._entries.values()) if (e.state === "upload" || e.state === "finish") list.push(e);
@@ -471,11 +628,16 @@ export class Ithaca4DGS extends THREE.Object3D {
     const ups = list.filter((e) => e.state === "upload");
     if (!ups.length) return;
     const lo = (this._mobile ? 4 : 8) * MB, hi = (this._mobile ? 32 : 96) * MB;
-    const normal = Math.min(hi, Math.max(lo, (UPLOAD_TARGET_MS / Math.max(1e-3, this._msPerMB)) * MB));
+    const targetMs = Math.max(4, Math.min(10, 150 * this._frameDur));
+    const normal = Math.min(hi, Math.max(lo, (targetMs / Math.max(1e-3, this._msPerMB)) * MB));
     let budget = this.ready ? normal : 4 * normal;
     if (this.ready && this.playing) {
-      const frames = (when.get(ups[0]) - 0.6) / Math.max(1 / 120, this._frameDur);
-      budget = Math.min(3 * normal, Math.max(budget, ups[0].handle.remaining / Math.max(1, frames)));
+      let sum = 0, wanted = 0;
+      for (const e of ups) {
+        sum += e.handle.remaining;
+        wanted = Math.max(wanted, sum / Math.max(1, (when.get(e) - 0.6) / Math.max(1 / 120, this._frameDur)));
+      }
+      budget = Math.min(3 * normal, Math.max(budget, wanted));
     }
     const t0 = performance.now();
     let done = 0;
@@ -501,16 +663,23 @@ export class Ithaca4DGS extends THREE.Object3D {
         this._release(e);
         this._entries.delete(e.key);
         emptyReserve(renderer);
-        this._capacity = Math.max(2, [...this._entries.values()].filter((x) => x.kind === "seq" && x.state === "ready").length);
+        this._gpuCap = Math.max(2, [...this._entries.values()].filter((x) => x.kind === "seq" && x.state === "ready").length);
+        this._capacity = Math.min(this._capacity || 2, this._gpuCap);
         this.stats.capacity = this._capacity;
       }
       return;
     }
     const { pos, vel, opa, mot, trigs } = e.sort, drop = this.mesh.releaseData(e.handle);
-    this._sorter.postMessage({ type: "add", id: e.id, count: e.count, pos, vel, opa, mot, trigs, drop },
+    // chunk: cut into chunks lent to the sort helpers (0.5.0)
+    this._sorter.postMessage({ type: "add", id: e.id, count: e.count, pos, vel, opa, mot, trigs, drop, chunk: this._helpersMax > 0 },
                              [pos.buffer, vel.buffer, opa.buffer, ...(mot ? [mot.buffer] : []), ...drop]);
     e.sort = null;
     e.state = "ready";
+    if (e.kind === "seq") {                           // loads measured from the first fetch (start rule)
+      this._readyBytes += e.raw || 0;
+      this._readyCount++;
+      this._loadMeasure = { ms: performance.now() - this._load0, bytes: this._readyBytes };
+    }
     if (e.kind === "seq")
       this.dispatchEvent({ type: "progress", loaded: [...this._entries.values()].filter((x) => x.kind === "seq" && x.state === "ready").length,
                            total: this.sequences.length });
@@ -527,6 +696,9 @@ export class Ithaca4DGS extends THREE.Object3D {
   _setupDevice(renderer) {
     this._renderer0 = renderer;
     this._budgetMB = this._budgetOption || memoryBudgetMB(renderer.getContext(), this._mobile);
+    this._xrBudgetMB = this._xrBudgetOption || xrMemoryBudgetMB(this._budgetMB, this._mobile, this._headset);
+    this.stats.budgetMB = this._budgetMB;
+    this._recomputeCapacity();
     // reserve of released textures: desktop only, at most 15 % of the budget (1 200 MB)
     retainPool(renderer, this._mobile ? 0 : Math.min(1200, 0.15 * this._budgetMB) * MB);
   }
@@ -631,15 +803,21 @@ export class Ithaca4DGS extends THREE.Object3D {
 
   _tick(renderer, camera) {
     const now = performance.now();
-    const dt = this._lastNow ? Math.min((now - this._lastNow) / 1000, 0.1) : 0;
+    const gap = this._lastNow ? (now - this._lastNow) / 1000 : 0;
+    const dt = Math.min(gap, 0.1);
     this._lastNow = now;
+    if (this._sorting && now - this._sorting.t0 > 10000) this._sorting = null;   // lost answer: sort again
+    // 0.5.0: more than 0.75 s (and 4 frame durations) without a frame — an immersive session opening or closing, a tab
+    // coming back — the sound is cut and resumes from the frame shown: the time never jumps on the sound
+    // (real frame duration, uncapped: on a very slow device the threshold rises)
+    if (gap > Math.max(0.75, 4 * this._gapDur)) this._cutSound();
+    if (gap > 0 && gap < 3) this._gapDur = 0.8 * this._gapDur + 0.2 * gap;
     if (dt > 0) this._frameDur = 0.9 * this._frameDur + 0.1 * dt;
     if (!this.sequences.length || !this.totalFrames) return;
     if (!this._renderer0) this._setupDevice(renderer);
-    if (!this._capacity && this._seqBytes && this._budgetMB) {
-      this._capacity = Math.max(2, Math.min(this.sequences.length, Math.floor((this._budgetMB * MB) / this._seqBytes)));
-      this.stats.capacity = this._capacity;
-    }
+    const xr = !!(renderer.xr && renderer.xr.isPresenting);
+    if (xr !== this._xr) this._xrChange(xr);
+    this._reduceHelpers();
 
     const n = this.sequences.length;
     let frame = this._time * this.fps;
@@ -670,20 +848,27 @@ export class Ithaca4DGS extends THREE.Object3D {
       }
     }
 
-    // window of sequences ahead (fetch, decode, junctions), GPU uploads by bands
+    // window of sequences ahead (fetch, decode, junctions), GPU uploads by bands, ceiling of the sort helpers
     this._feed(k, frame);
     this._pump(renderer, k);
+    this._updateCeiling(now, k);
 
-    // what is drawn: inside a crossfade overlap its junction model (both sequences, continuous weights), else sequence k
+    // what is drawn: inside a crossfade overlap its junction model (both sequences, continuous weights), else sequence k;
+    // 0.5.0: when neither is drawable, the sequence shown before is held at its last frame (never an empty screen),
+    // also at the loop (end → start); time and sound wait (playing speed unchanged)
     const zone = this._zones.length ? this._zoneAt(Math.floor(frame)) : null;
     const J = zone ? this._entries.get("j" + zone.a) : null;
     const useJ = !!(J && J.state === "ready" && J.order);
     const e = this._entries.get(k);
-    const shown = useJ ? J : e && e.state === "ready" ? e : null;
+    let shown = useJ ? J : e && e.state === "ready" && (e.order || !this.ready) ? e : null, held = null;
+    if (!shown && this.ready) {
+      const h = this._active >= 0 ? this._entries.get(this._active) : null;
+      if (h && h.kind === "seq" && h.state === "ready" && h.order) held = h;
+    }
     if (shown && this.mesh.current !== shown.handle) {
       this.mesh.useData(shown.handle);
       this._active = k;
-    }
+    } else if (held && this.mesh.current !== held.handle) this.mesh.useData(held.handle);
     if (useJ) {
       const s = Math.min(1, Math.max(0, (frame - zone.start) / Math.max(1, zone.end + 1 - zone.start)));
       this.mesh.setSideWeights(1 - s, s);
@@ -691,17 +876,25 @@ export class Ithaca4DGS extends THREE.Object3D {
     if (!this.ready && shown && shown.order) {
       this.ready = true;
       this.dispatchEvent({ type: "ready" });
-      if (this.autoplay && !this.playing) this.play();
+      if (this.autoplay && !this.playing) this._startPending = true;
     }
-    const t = this._normalized(this._time);
+    if (this._startPending) {                          // autoplay: start rule (startWhen)
+      const why = this._startReason(k);
+      if (why) { this.stats.startReason = why; this.play(); }
+    }
+    const heldT = held ? this._normalized((this.sequences[held.key].first + this.sequences[held.key].frames - 1) / this.fps) : 0;
+    const t = held ? heldT : this._normalized(this._time);
     this.mesh.setTime(t);
     this.mesh.setFade(1);
+    if (held && this.playing) { this.stats.heldFrames++; this._heldAt = now; }
     this._syncSound(false);
     if (this._sorting) return;
 
-    // sort what is drawn; within AHEAD_S of what comes next (junction, or the next sequence), alternate with a pre-sort
-    // of it at its first frame
-    // (startUp: when it comes, in this loop; tUp: its own time then)
+    const cone = this._cone(renderer, camera);
+    // held: sorted again at its last instant when the camera moves (immersive sessions: the device moves)
+    if (held) { this._sort(held, heldT, camera, cone); return; }
+    // sort what is drawn; within max(AHEAD_S, 4 sorts) of what comes next (junction, or the next sequence), alternate with
+    // a pre-sort of it at its first frame (startUp: when it comes, in this loop; tUp: its own time then)
     let up = null, startUp = 0, tUp = 0;
     const next = k + 1 < n ? k + 1 : this.loop && n > 1 ? 0 : -1;
     if (useJ) { up = this._entries.get(zone.a + 1); startUp = tUp = (zone.end + 1) / this.fps; }
@@ -712,37 +905,199 @@ export class Ithaca4DGS extends THREE.Object3D {
       else if (next === 0) { up = this._entries.get(0); startUp = this._range[1] / this.fps; tUp = this._range[0] / this.fps; }
     }
     const untilUp = up ? startUp - this._time : Infinity;
-    if (up && up !== shown && up.state === "ready" && untilUp < AHEAD_S && ((this._req & 1) || !shown))
-      return this._sort(up, this._normalized(tUp), camera);
-    if (shown) this._sort(shown, t, camera);
-    else this._req++;
-  }
-
-  _sort(entry, t, camera) {
-    const mv = this._mv || (this._mv = new THREE.Matrix4());
-    mv.multiplyMatrices(camera.matrixWorldInverse, this.mesh.matrixWorld);
-    const m = mv.elements;
-    this._sorting = true;
+    const pre = up && up !== shown && up.state === "ready" && untilUp < Math.max(AHEAD_S, 4 * this._sortDur);
+    if (pre && ((this._req & 1) || !shown) && this._sort(up, this._normalized(tUp), camera, cone)) return;
+    if (shown && this._sort(shown, t, camera, cone)) return;
+    if (pre && this._sort(up, this._normalized(tUp), camera, cone)) return;
     this._req++;
-    // keep what fades in during the next 2 video frames (the order is used for the coming frames)
-    const lookahead = this.totalFrames > 1 ? 2 / (this.totalFrames - 1) : 0;
-    this._sorter.postMessage({ type: "sort", id: entry.id, req: this._req, time: t, ahead: lookahead, row: [m[2], m[6], m[10], m[14]] });
   }
 
-  _onSorted({ id, order, visible, ms }) {
-    this._sorting = false;
-    this.stats.sortMs = ms;
+  /** Autoplay start rule (0.5.0, startWhen): "first": as soon as the first sequence is on screen; "full": once the window
+      of sequences ahead is loaded; "auto": window loaded, or the preparation (sequences ready per second since the first
+      fetch) at least 1.25 times faster than playback AND every sequence of the first loop projected in time (measured
+      download + decode rate, a place freed only when playback leaves the sequence it replaces). Speed never changed. */
+  _startReason(k) {
+    const n = this.sequences.length;
+    if (this.startWhen === "first") return "first";
+    if (n <= 1) return "single";
+    const win = this._window(k), ready = (j) => this._entries.get(j)?.state === "ready";
+    if (win.every(ready)) return "window_full";
+    if (this.startWhen === "full" || !this._loadMeasure || !ready(k)) return null;
+    const s = (performance.now() - this._load0) / 1000, prep = s > 0 ? this._readyCount / s : 0;
+    const framesPerSeq = this.sequences.reduce((a, x) => a + (x.frames || 0), 0) / n;
+    if (prep < (1.25 * this.fps) / Math.max(1, framesPerSeq)) return null;
+    const msPerByte = this._loadMeasure.ms / Math.max(1, this._loadMeasure.bytes), cap = Math.max(1, this._capacity || 2);
+    const order = [], playAt = [0];
+    for (let i = 0; i < n; i++) { const j = k + i; if (j >= n && !this.loop) break; order.push(j % n); }
+    for (let i = 1; i <= order.length; i++) playAt[i] = playAt[i - 1] + (1000 * (this.sequences[order[i - 1]].frames || 0)) / this.fps;
+    let t = 0;                                        // ms from now: end of the loads
+    for (let i = 1; i < order.length; i++) {
+      const j = order[i], e = this._entries.get(j);
+      if (ready(j)) continue;
+      const progress = !e ? 0 : e.state === "loading" ? (e.downloading ? 0 : 0.75) : 0.9;
+      const place = i >= cap ? playAt[Math.min(order.length, i - cap + this._keptFirst() + 1)] : 0;
+      t = Math.max(t, place) + (e?.raw || this._rawBytes) * msPerByte * (1 - progress);
+      if (1.15 * t + 500 > playAt[i]) return null;
+    }
+    return "no_pause";
+  }
+
+  /** Ceiling of the sort helpers (0.5.0, decodes first): reserve = sequences ready in a row ahead of the one played. A
+      frame held less than 8 s ago AND a reserve < 2 → no helper; a held frame or a reserve < min(3, capacity − 1) → 1 at
+      most; window entirely ready for 10 s → one more every 10 s up to the maximum. No ceiling when the whole video fits
+      in memory or before the start. */
+  _updateCeiling(now, k) {
+    const c = this._ceiling, cap = Math.max(1, this._capacity || 2);
+    if (!this._started || this.sequences.length <= cap) { c.h = this._helpersMax; c.reason = "time"; return; }
+    const win = this._window(k), ready = (j) => this._entries.get(j)?.state === "ready";
+    let reserve = 0;
+    for (let i = 1; i < win.length && ready(win[i]); i++) reserve++;
+    const heldRecently = now - this._heldAt < 8000, target = Math.min(3, cap - 1);
+    if (heldRecently && reserve < 2) { c.h = 0; c.reason = "waiting"; this._fullSince = 0; }
+    else if (heldRecently || reserve < target) { c.h = Math.min(c.h, 1); c.reason = heldRecently ? "waiting" : "reserve"; this._fullSince = 0; }
+    else if (win.every(ready)) {
+      if (!this._fullSince) this._fullSince = now;
+      if (now - this._fullSince > 10000 && now - this._ceilingRaised > 10000 && c.h < this._helpersMax) { c.h++; this._ceilingRaised = now; }
+    } else this._fullSince = 0;
+  }
+
+  /** Entering / leaving an immersive session: sound cut (it resumes from the first frame shown in the session), budget of
+      the session on phones (1 100 MB by default: extra sequences released at once, idle decoders closed), sort tuning
+      window reset. */
+  _xrChange(xr) {
+    this._xr = xr;
+    this._xrTight = xr && (this._xrBudgetOption !== null || (this._mobile && !this._headset));
+    this._cutSound();
+    this._choice.reevaluate(xr ? "xr" : "3d");
+    this._recomputeCapacity();
+    if (this._xrTight) {
+      const idle = this._decoders.filter((d) => !d.busy);
+      for (const d of idle) d.w.terminate();
+      this._decoders = this._decoders.filter((d) => d.busy);
+      if (this._renderer0) emptyReserve(this._renderer0);
+    }
+  }
+
+  /** Camera cone for the sort (0.5.0): gaussians whose centre is outside the screen cone of the camera (union of the
+      views in immersive sessions), widened by 10° each side and by 10 % of the model radius, are left out of the sort
+      and of the drawing. cullOutsideView: "auto" (immersive sessions only), true (always), false (never). */
+  _cone(renderer, camera) {
+    if (!(this.cullOutsideView === true || (this.cullOutsideView === "auto" && this._xr)) || !this._sphere) return null;
+    let cams = [camera];
+    if (this._xr && renderer.xr.getCamera) { const ac = renderer.xr.getCamera(); if (ac && ac.cameras && ac.cameras.length) cams = ac.cameras; }
+    let tx = 0, ty = 0;
+    for (const c of cams) {
+      const P = c.projectionMatrix && c.projectionMatrix.elements;
+      if (!P || !(P[0] > 0) || !(P[5] > 0) || P[15] !== 0) return null;   // orthographic or unknown projection: no cone
+      tx = Math.max(tx, Math.abs((1 - P[8]) / P[0]), Math.abs((-1 - P[8]) / P[0]));
+      ty = Math.max(ty, Math.abs((1 - P[9]) / P[5]), Math.abs((-1 - P[9]) / P[5]));
+    }
+    const widen = (v) => Math.tan(Math.min(1.45, Math.atan(v) + WIDEN));
+    const mv = this._mvFor(camera).elements;
+    return { tx: widen(tx), ty: widen(ty), margin: 0.1 * Math.hypot(mv[2], mv[6], mv[10]) * this._sphere.radius };
+  }
+
+  _mvFor(camera) {
+    const mv = this._mv || (this._mv = new THREE.Matrix4());
+    return mv.multiplyMatrices(camera.matrixWorldInverse, this.mesh.matrixWorld);
+  }
+
+  /** Camera moved by less than 1 % of the model radius seen, for every point of the model sphere (depth and position on
+      screen): only gaussians less than ≈ 1 cm apart could swap places, invisible in the blending. */
+  _sameView(A, B) {
+    const s = this._sphere;
+    if (!s) return false;
+    const r = Math.max(1e-6, s.radius), px = s.pivot.x, py = s.pivot.y, pz = s.pivot.z, scale = Math.hypot(B[2], B[6], B[10]) * r;
+    for (let l = 0; l < 3; l++) {
+      const da = B[l] - A[l], db = B[4 + l] - A[4 + l], dc = B[8 + l] - A[8 + l], dd = B[12 + l] - A[12 + l];
+      if (Math.abs(da * px + db * py + dc * pz + dd) + Math.hypot(da, db, dc) * r > 0.01 * scale) return false;
+    }
+    return true;
+  }
+
+  /** Sorts entry at video time t (normalized) for camera; false when skipped (0.5.0: the last order is kept while the
+      camera barely moved AND it still covers the time played until a new sort would be back). In playback an order keeps
+      the gaussians visible until the next one arrives (ahead ≈ 2.5 sort durations). */
+  _sort(entry, t, camera, cone = null) {
+    const m = this._mvFor(camera).elements, N1 = Math.max(1, this.totalFrames - 1);
+    const ahead = this.playing ? Math.min(1, ((2.5 * this._sortDur + 0.05) * this.fps) / N1) : 0;
+    if (entry.order && entry.sortView && !cone === !entry.sortCone && t >= entry.sortT - 1e-9 && this._sameView(entry.sortView, m)) {
+      const need = this.playing ? ((1.5 * this._sortDur + 0.05) * this.fps) / N1 : 0;   // one more sort before the end of the margin
+      if (t + need <= entry.sortT + entry.sortAhead + 1e-9) { this.stats.sortsSkipped++; return false; }
+    }
+    // helpers only for sets cut into chunks (200 000 gaussians or more, sort.worker.js)
+    const h = this._helpersMax && entry.count >= 200000 ? this._ensureHelpers(this._choice.helpersForSort()) : 0;
+    const view = Float32Array.from(m);
+    this._req++;
+    // counted for the helper tuning: sorts in playback whose instant changed (centres recomputed)
+    const counted = this.playing && this._started && entry.sortT !== undefined && Math.abs(t - entry.sortT) > 1e-9;
+    this._sorting = { entry, t0: performance.now(), view, t, ahead, cone: !!cone, counted, req: this._req };
+    this._sorter.postMessage({ type: "sort", id: entry.id, req: this._req, time: t, ahead, view, near: 1e-3, cone, helpers: h });
+    return true;
+  }
+
+  _onSorted(data) {
+    const s = this._sorting;
+    if (!s || data.req !== s.req) return;             // answer of a sort cancelled meanwhile
+    this._sorting = null;
+    if (data.type === "error") {
+      // helpers failing: one thread from now on; chunks of the set lost (mute helper): the entry is released and reloaded
+      if (data.lost || /^helper/.test(data.message || "")) this._choice.fallback();
+      if (data.lost) for (const [k, e] of this._entries) if (e.id === data.id) { this._release(e); this._entries.delete(k); }
+      return;
+    }
+    const now = performance.now(), ms = now - s.t0;
+    this._sortDur = 0.8 * this._sortDur + 0.2 * Math.min(1, ms / 1000);
+    if (s.counted) this._choice.note(data.helpers || 0, ms);
+    this.stats.sortMs = data.ms;
+    this.stats.sortHelpers = data.helpers || 0;
     this._sortCount++;
-    const now = performance.now();
     if (now - this._sortWindow > 1000) {
       this.stats.sortsPerSecond = (this._sortCount * 1000) / (now - this._sortWindow);
       this._sortCount = 0; this._sortWindow = now;
+      this.stats.memoryMB = Math.round(this._memoryNow() / MB);
     }
-    for (const e of this._entries.values()) if (e.id === id && e.handle && e.state === "ready") {
-      this.mesh.setOrder(e.handle, order, visible);
-      e.order = true;
-      if (e.handle === this.mesh.current) { this.stats.visible = visible; this.stats.gaussians = e.handle.count; }
+    for (const e of this._entries.values()) if (e.id === data.id && e.handle && e.state === "ready") {
+      this.mesh.setOrder(e.handle, data.order, data.visible);
+      Object.assign(e, { order: true, sortView: s.view, sortT: s.t, sortAhead: s.ahead, sortCone: s.cone });
+      if (e.handle === this.mesh.current) { this.stats.visible = data.visible; this.stats.gaussians = e.handle.count; }
     }
+  }
+
+  // ── sort helpers (0.5.0) ───────────────────────────────────────────────────────────────────────────────────────
+  /** At least h helper threads open, each linked to the sort worker by a MessageChannel; returns the number available. */
+  _ensureHelpers(h) {
+    if (h <= 0) return 0;
+    if (this._helpers.length < h) {
+      try {
+        while (this._helpers.length < h) {
+          const hu = new URL("./workers/sortHelper.worker.js", import.meta.url);
+          const w = sameOrigin(hu) ? new Worker(new URL("./workers/sortHelper.worker.js", import.meta.url), { type: "module" }) : stubWorker(hu);
+          w.onerror = () => this._choice.fallback();
+          this._helpers.push(w);
+        }
+      } catch (e) { /* no more threads */ }
+      this._wireHelpers();
+    }
+    return Math.min(h, this._helpers.length);
+  }
+
+  _wireHelpers() {
+    try {
+      const ports = this._helpers.map((w) => {
+        const c = new MessageChannel();
+        w.postMessage({ type: "client", port: c.port2 }, [c.port2]);
+        return c.port1;
+      });
+      this._sorter.postMessage({ type: "helpers", ports }, ports);
+    } catch (e) { this._choice.fallback(); }
+  }
+
+  /** Extra helpers closed when no sort is in progress (a sort in progress has chunks lent to them) and no trial runs. */
+  _reduceHelpers() {
+    if (this._helpers.length <= this._wantedHelpers || this._sorting || this._choice.state().trial) return;
+    for (const w of this._helpers.splice(this._wantedHelpers)) w.terminate();
+    this._wireHelpers();
   }
 
   /** Clock of the frame. The sound track, when it is heard, leads: the time follows the screen and catches up with the
@@ -843,14 +1198,22 @@ export class Ithaca4DGS extends THREE.Object3D {
     this._syncSound(true);
   }
 
+  /** Sound cut (0.5.0): paused now, it resumes from the frame shown (re-seeked on its next start), never the reverse. */
+  _cutSound() {
+    const s = this._sound;
+    if (!s) return;
+    if (!s.el.paused) { s.el.pause(); this.stats.soundCuts++; }
+    s.cut = true;
+  }
+
   _syncSound(force) {
     const s = this._sound;
     if (!s) return;
     const target = s.offset + this._time;
     if (!this.playing || this.waiting) { if (!s.el.paused) s.el.pause(); return; }
-    // re-seek only on demand (play, seek, loop) or after a real desync (> 2 s: e.g. the sound ended before the video);
-    // otherwise the frame follows the sound (_advance)
-    if (force || Math.abs(s.el.currentTime - target) > 2) { s.el.currentTime = target; s.sync = true; }
+    // re-seek only on demand (play, seek, loop, sound cut) or after a real desync (> 2 s: e.g. the sound ended before the
+    // video); otherwise the frame follows the sound (_advance)
+    if (force || s.cut || Math.abs(s.el.currentTime - target) > 2) { s.el.currentTime = target; s.sync = true; s.cut = false; }
     // autoplay policies: a blocked play() is retried only on play() / seek, not every frame
     if (s.el.paused && (force || !s.blocked)) {
       s.sync = true;
@@ -874,6 +1237,7 @@ export class Ithaca4DGS extends THREE.Object3D {
     this._junctions?.terminate();
     this._junctions = null;
     this._sorter.terminate();
+    for (const w of this._helpers.splice(0)) w.terminate();
     if (this._renderer0) releasePool(this._renderer0);
     this.mesh.dispose();
     this.fadeMesh.dispose();

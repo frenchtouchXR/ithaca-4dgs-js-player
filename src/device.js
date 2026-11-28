@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 French Touch Factory / ITHACA
-// Device classes used for the automatic settings of Ithaca4DGS (0.4.0): light mode, parallel decodes, memory budget.
+// Device classes used for the automatic settings of Ithaca4DGS (0.4.0): light mode, parallel decodes, memory budget;
+// 0.5.0: headsets, sort helpers, memory budget in XR.
 
 const nav = () => (typeof navigator !== "undefined" ? navigator : {});
 
@@ -38,4 +39,20 @@ export function memoryBudgetMB(gl, mobile = isMobile()) {
   if (/NVIDIA|GeForce|Quadro|RTX|Radeon (RX|Pro)|Intel\(R\) Arc|Arc A\d/i.test(name)) return 8000;
   if (/Apple/i.test(name)) return 4000;
   return 3000;
+}
+
+/** Headset (Meta Quest, Pico, Vive Focus…): its browser user agent. Headsets keep their normal budget in XR. */
+export function isHeadset() {
+  return /OculusBrowser|Quest|Pico|Vive|Wolvic/i.test(nav().userAgent || "");
+}
+
+/** Sort helpers at most (0.5.0): cores − 3 (the sort worker, and 2 cores left to the display and the decodes), 4 at most. */
+export function sortHelperCount() {
+  return Math.min(4, Math.max(0, (nav().hardwareConcurrency || 2) - 3));
+}
+
+/** Memory granted to the sequences during an immersive (XR) session (MB): phones and tablets 1 100 (camera, AR runtime
+    and session come on top: 4 sequences of 247 MB, 3 of 287 MB), headsets and computers their normal budget. */
+export function xrMemoryBudgetMB(normalMB, mobile = isMobile(), headset = isHeadset()) {
+  return mobile && !headset ? Math.min(1100, normalMB) : normalMB;
 }

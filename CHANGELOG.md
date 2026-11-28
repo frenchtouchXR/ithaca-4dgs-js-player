@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.5.0 — 2026-11-28
+
+Ported from the ITHACA site viewer (version 20261127h, same engine at the origin, MIT). **No change needed in existing
+code**: every 0.4 option, method and event keeps its meaning; the new options are optional, with automatic defaults.
+Playing speed unchanged, no data removed from the sequences.
+
+### Never an empty screen
+- When the next sequence is not ready, the sequence shown is no longer released: its last frame stays on screen, time
+  and sound wait (`waiting` / `playing` as before), playback resumes as soon as the next one is sorted; also at the loop
+  (end → start). While held it is sorted again at its last instant when the camera moves. Phones: the held sequence takes
+  a place of the window (no new load beyond capacity − 1); computers: it is added for the time of the wait.
+  `stats.heldFrames`.
+- End of loop: the first sequences stay in memory during the whole playback, within the window and the budget (2 from 6
+  places, 1 from 4, none below or when the whole video fits): no reload at the loop. Option `keepFirstSequences`.
+
+### No time jump when a WebXR session opens
+- Beyond 0.75 s (and 4 frame durations) without a frame — session opening or closing, tab coming back — the sound is
+  cut and resumes from the frame shown; entering / leaving a session also cuts it until the first frame of the session.
+  `stats.soundCuts`.
+
+### Memory budget at all times
+- Capacity (sequences kept) recomputed at each decoded sequence on its real weight: GPU textures + copy kept by the sort
+  worker (+ junction models with transitions), leaving the room of one sequence in flight and of the sort helpers.
+- A decode starts only when its room fits in the budget (ready: textures + sort copy; being sent to the GPU: ≈ 2 ×
+  textures + sort copy; loading: file + decoded data); 2 decodes at most until the first weight is known.
+- Phones: sequences heavier than 150 MB decoded 2 at a time with 1 waiting for the GPU at most; a new decode only while at
+  most one sequence waits for the GPU.
+- Immersive sessions on phones and tablets: budget of 1 100 MB (`xrMemoryBudgetMB`), 2 decodes at most, extra sequences
+  released at once, idle decoders closed; budget restored when the session ends. Headsets keep their budget.
+- GPU uploads paced on all the sequences waiting (cumulated in playing order), target 4 ms per frame or 15 % of long frames
+  (10 ms at most).
+- `stats.memoryMB`, `budgetMB`.
+
+### Start on the real preparation rate (`startWhen`)
+- `"auto"`: autoplay starts once the sequences ahead are loaded, or earlier when the preparation (sequences ready per
+  second since the first fetch) is at least 1.25 times faster than playback and every sequence of the first loop is
+  projected in time. `"first"`: 0.4 behaviour. `stats.startReason`.
+
+### Faster sort
+- One counting-sort pass on 16-bit keys (depth quantized between the nearest and the farthest centre) instead of two
+  radix passes; centres computed inline (HD 4DGS screw motion without closures) and kept between sorts at the same
+  instant (pause, waiting, pre-sort of the next sequence).
+- Sort skipped while the camera barely moves (< 1 % of the model radius) and the last order still covers the time
+  played; in playback an order keeps the gaussians visible until the next one arrives. `stats.sortsSkipped`.
+- Camera cone in immersive sessions (union of the eyes, widened by 10° and 10 % of the model radius): gaussians outside
+  it are left out of the sort and the drawing. Option `cullOutsideView`.
+- Several cores: sequences of 200 000 gaussians or more are cut once into 24 chunks in the sort worker; at each sort the
+  chunks are lent (transferred without copy) to helper threads and come back with their depths; same order as one thread,
+  memory of one thread. The number of helpers (option `sortHelpers`, default cores − 3, 4 at most) is tuned continuously:
+  window of 10 sorts, ±1 helper tried at most every 10 s (every minute once stable), kept if the median time drops by
+  8 % and no more frames are held; lowered at once while the reserve of ready sequences drops or after a held frame
+  (decodes first). Helpers failing: one thread. `stats.sortHelpers`, `sortHelpersMax`.
+- New modules: `workers/sortCore.js`, `workers/sortHelper.worker.js`, `sortChoice.js`.
+
+### Not ported
+- The GPU depth route of the site viewer (WebGL2 transform feedback): it drives raw GL state inside the host's three.js
+  renderer and is desktop only (never on phones); the multi-core sort covers the need.
+
+
 ## 0.4.0 — 2026-11-24
 
 Smooth playback of long and heavy videos, true crossfade, smooth sound clock, light mode on phones and headsets.

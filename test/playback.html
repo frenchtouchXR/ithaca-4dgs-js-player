@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Ithaca4DGS playback</title>
+<style>html,body{margin:0;height:100%;background:#202124;overflow:hidden}canvas{display:block}</style>
+<script type="importmap">{ "imports": { "three": "../node_modules/three/build/three.module.js" } }</script>
+</head><body>
+<script type="module">
+// Playback run (0.5.0): frames with nothing drawn after "ready" (must stay 0: the performer is never erased), held
+// frames, waits, sorts (skipped, helpers), memory estimate against the budget, start rule; optional freeze of the main
+// thread (gap=s at freezeAt=s) to check that the time does not jump. Options of the player from the address.
+import * as THREE from "three";
+import { Ithaca4DGS } from "../src/index.js";
+const q = new URLSearchParams(location.search);
+const W = Number(q.get("w") || 320), H = Number(q.get("h") || 180), SECONDS = Number(q.get("s") || 20);
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, W / H, 0.05, 100);
+camera.position.fromArray((q.get("cam") || "0,1.1,3.2").split(",").map(Number));
+camera.lookAt(0, 0.85, 0);
+const opt = (k) => (q.has(k) ? (/^-?\d+(\.\d+)?$/.test(q.get(k)) ? Number(q.get(k)) : q.get(k) === "true" ? true : q.get(k) === "false" ? false : q.get(k)) : undefined);
+const options = {};
+for (const k of ["memoryBudgetMB", "xrMemoryBudgetMB", "sortHelpers", "startWhen", "cullOutsideView", "keepFirstSequences", "decoders", "light", "crossfade"])
+  if (opt(k) !== undefined) options[k] = opt(k);
+// slow=ms: every fetch delayed (a slow network: sequences late, held frames)
+const slow = Number(q.get("slow") || 0);
+if (slow) options.fetchFn = async (...a) => { await new Promise((r) => setTimeout(r, slow)); return fetch(...a); };
+const video = new Ithaca4DGS({ src: q.get("src"), loop: true, ...options });
+scene.add(video);
+window.__video = video;
+const t0 = performance.now();
+let readyAt = 0, startAt = 0, blank = 0, frames = 0, maxMem = 0, waits = 0, waitMs = 0, waitFrom = 0, maxJump = 0, lastT = null, loops = 0;
+const orbit = q.get("orbit") === "1";
+video.addEventListener("ready", () => { readyAt = performance.now() - t0; });
+video.addEventListener("waiting", () => { waits++; waitFrom = performance.now(); });
+video.addEventListener("playing", () => { if (waitFrom) waitMs += performance.now() - waitFrom; waitFrom = 0; });
+video.addEventListener("error", (e) => { window.__result = { error: String(e.error && e.error.message || e.error) }; });
+const freezeAt = Number(q.get("freezeAt") || 0), gap = Number(q.get("gap") || 0);
+let frozen = false, freezeStep = null, freezeCuts = null, afterFreeze = false;
+renderer.setAnimationLoop(() => {
+  const now = performance.now();
+  if (orbit) { const a = (now - t0) / 4000; camera.position.set(3.2 * Math.sin(a), 1.1, 3.2 * Math.cos(a)); camera.lookAt(0, 0.85, 0); }
+  renderer.render(scene, camera);
+  if (video.ready) {
+    frames++;
+    if (video.mesh.geometry.instanceCount === 0) blank++;
+    if (video.playing && !startAt) startAt = now - t0;
+    const ct = video.currentTime;
+    if (afterFreeze) { freezeStep = +(ct - lastT).toFixed(3); freezeCuts = video.stats.soundCuts; afterFreeze = false; }
+    if (lastT !== null && video.playing) { const d = ct - lastT; if (d < -1) loops++; else maxJump = Math.max(maxJump, d); }
+    lastT = ct;
+    maxMem = Math.max(maxMem, video._memoryNow() / 1e6);
+    if (freezeAt && !frozen && startAt && now - t0 - startAt > freezeAt * 1000) {   // main thread frozen (an XR session opening)
+      frozen = true; const until = performance.now() + gap * 1000; while (performance.now() < until) { /* busy */ }
+      afterFreeze = true;
+    }
+  }
+  if (!window.__result && now - t0 > SECONDS * 1000) {
+    const s = video.stats;
+    window.__result = { ready_ms: Math.round(readyAt), start_ms: Math.round(startAt), start: s.startReason, frames, blank_frames: blank,
+      held_frames: s.heldFrames, waits, wait_ms: Math.round(waitMs), loops, max_time_step_s: +maxJump.toFixed(3), current_time: +video.currentTime.toFixed(2),
+      capacity: s.capacity, kept_first: s.keptFirst, budget_mb: s.budgetMB, sequence_mb: s.sequenceMB, max_memory_mb: Math.round(maxMem),
+      sort_ms: +s.sortMs.toFixed(1), sorts_per_s: +s.sortsPerSecond.toFixed(1), sorts_skipped: s.sortsSkipped, helpers: s.sortHelpers,
+      helpers_max: s.sortHelpersMax, helper_threads: video._helpers.length, choice: video._choice.state(), forced_uploads: s.forcedUploads,
+      decoders: s.decoders, gaussians: s.gaussians, visible: s.visible, light: s.light, sound_cuts: s.soundCuts, freeze_time_step_s: freezeStep, cuts_after_freeze: freezeCuts, hard_syncs: s.hardSyncs, sound: !!video._sound, sound_paused: video._sound ? video._sound.el.paused : null };
+  }
+});
+</script></body></html>
