@@ -59,6 +59,9 @@ export class SplatMesh extends THREE.Mesh {
         uOpacity: { value: 1 },
         uTrigs: { value: 0 }, uE: { value: neutral().E }, uF: { value: neutral().F }, uTScale: { value: 1 }, uTCut: { value: 0 },
         uShDeg: { value: 0 }, uSideW: { value: new THREE.Vector2(1, 1) },
+        uCCOn: { value: 0 }, uCCGain: { value: new THREE.Vector3(1, 1, 1) }, uCCParam: { value: new THREE.Vector4(1, 0, 1, 1) },
+        uCKOn: { value: 0 }, uCKBox: { value: 0 }, uCKH: { value: new THREE.Vector2(0, 1) }, uCKS: { value: new THREE.Vector2(0, 1) },
+        uCKV: { value: new THREE.Vector2(0, 0.1) }, uCKC: { value: new THREE.Vector3() }, uCKD: { value: new THREE.Vector3(1, 1, 1) },
       },
     });
     // attribute 0 must be the per-vertex one: ANGLE on Direct3D 11 (Chrome / Edge on Windows) otherwise repeats the
@@ -159,6 +162,19 @@ export class SplatMesh extends THREE.Mesh {
   setSideWeights(w1, w2) { this.material.uniforms.uSideW.value.set(w1, w2); }
 
   raycast() {}                                          // splats are not pickable as a quad mesh
+
+  /** Colour grading and chroma key (0.6.0): u = colorimetryUniforms(…) (format/colorimetry.js), or null (neutral). */
+  setColorimetry(u) {
+    const U = this.material.uniforms;
+    U.uCCOn.value = u && u.on ? 1 : 0;
+    if (u && u.on) { U.uCCGain.value.fromArray(u.gain); U.uCCParam.value.fromArray(u.params); }
+    const k = u && u.key;
+    U.uCKOn.value = k ? 1 : 0;
+    if (k) {
+      U.uCKH.value.fromArray(k.h); U.uCKS.value.fromArray(k.s); U.uCKV.value.fromArray(k.v);
+      U.uCKBox.value = k.box || 0; U.uCKC.value.fromArray(k.centre); U.uCKD.value.fromArray(k.demi);
+    }
+  }
 
   setBox(mode, center, half, toScene) {
     const u = this.material.uniforms;

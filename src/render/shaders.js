@@ -26,6 +26,12 @@ uniform highp sampler2D uE;   // HD 4DGS: anchor + σ (s), Bézier control point
 uniform usampler2D uF;        // SH degrees 1–3 as halves (6 texels per gaussian): HD 4DGS, or HD at degree 2–3
 uniform float uTScale, uTCut; // HD 4DGS: seconds of model time per unit of video time; soft temporal cut
 uniform int uShDeg;           // HD 4DGS: SH degree
+uniform int uCCOn;            // colour grading (0.6.0, format/colorimetry.js): RGB gain, then contrast, brightness,
+uniform vec3 uCCGain;         // saturation, 1 / gamma — as the ITHACA platform viewer
+uniform vec4 uCCParam;
+uniform int uCKOn, uCKBox;    // chroma key (0.6.0): H, S, V ranges of the graded BASE colour; box 1 inside / 2 outside
+uniform vec2 uCKH, uCKS, uCKV;
+uniform vec3 uCKC, uCKD;      // chroma key box (framed scene space)
 uniform vec2 uSideW;          // junction model of a crossfade (0.4.0): weights of its sides 1 and 2 (D.w bits 24–25)
 
 in float splatIndex;
@@ -52,6 +58,16 @@ vec4 qmul(vec4 a, vec4 b) {   // quaternions (w, x, y, z)
 float snorm8(uint u, uint s) { return (float((u >> s) & 255u) - 128.0) / 127.0; }
 // crossfade at constant density (0.4.0): the two sides together cover as one model; weight 0 hides, 1 keeps
 float sideFade(float a, float w) { return w >= 1.0 ? a : w <= 0.0 ? 0.0 : 1.0 - pow(max(1.0 - a, 0.0), w); }
+vec3 grade(vec3 c) {
+  c = (c * uCCGain - 0.5) * uCCParam.x + 0.5 + uCCParam.y;
+  c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uCCParam.z);
+  return pow(max(c, 0.0), vec3(uCCParam.w));
+}
+vec3 rgb2hsv(vec3 c) {
+  float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b)), d = mx - mn, h = 0.0;
+  if (d > 1e-6) h = mx == c.r ? mod((c.g - c.b) / d, 6.0) : mx == c.g ? (c.b - c.r) / d + 2.0 : (c.r - c.g) / d + 4.0;
+  return vec3(fract(h / 6.0), mx > 1e-6 ? d / mx : 0.0, mx);
+}
 void cull() { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); vColor = vec4(0.0); vUv = vec2(0.0); }
 
 void main() {
@@ -102,6 +118,22 @@ void main() {
     vec3 q = (uToScene * vec4(p, 1.0)).xyz;
     bool inside = all(lessThanEqual(abs(q - uBoxCenter), uBoxHalf));
     if ((uBoxMode == 1) != inside) { cull(); return; }
+  }
+  if (uCKOn == 1) {                                     // chroma key on the graded base colour (degree 0)
+    uvec4 e0 = texelFetch(uD, uv, 0);
+    vec3 k = max(vec3(unpackHalf2x16(e0.x), unpackHalf2x16(e0.y & 65535u).x), 0.0);
+    if (uCCOn == 1) k = grade(k);
+    vec3 hsv = rgb2hsv(clamp(k, 0.0, 1.0));
+    bool inH = uCKH.x <= uCKH.y ? (hsv.x >= uCKH.x && hsv.x <= uCKH.y) : (hsv.x >= uCKH.x || hsv.x <= uCKH.y);
+    if (inH && hsv.y >= uCKS.x && hsv.y <= uCKS.y && hsv.z >= uCKV.x && hsv.z <= uCKV.y) {
+      bool zone = true;
+      if (uCKBox != 0) {
+        vec3 qk = abs((uToScene * vec4(p, 1.0)).xyz - uCKC) - uCKD;
+        bool inside = max(qk.x, max(qk.y, qk.z)) <= 0.0;
+        zone = uCKBox == 1 ? inside : !inside;
+      }
+      if (zone) { cull(); return; }
+    }
   }
 
   vec4 vp = modelViewMatrix * vec4(p, 1.0);
@@ -174,6 +206,7 @@ void main() {
       }
     }
   }
+  if (uCCOn == 1) col = grade(max(col, 0.0));
   vColor = vec4(clamp(col, 0.0, 1.0), alpha);   // clamped to [0, 1] like the reference gaussian rasterizers (brighter haze otherwise)
   vUv = position.xy;
 }

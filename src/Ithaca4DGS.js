@@ -37,6 +37,7 @@
 //     barely moves, camera cone in immersive sessions) on several cores (helpers lent chunks of the sequences, number of
 //     helpers tuned continuously on the measured sort time, decodes first: sortChoice.js).
 import * as THREE from "three";
+import { colorimetryUniforms } from "./format/colorimetry.js";
 import { SplatMesh } from "./render/SplatMesh.js";
 import { open4dgs, fetchRange, is4dgs } from "./format/container4dgs.js";
 import { packedBuffers, packedBytes } from "./format/junction.js";
@@ -193,6 +194,16 @@ export class Ithaca4DGS extends THREE.Object3D {
     if (this._sound) { this._sound.el.playbackRate = this._rate; this._syncSound(true); }
   }
 
+  /** Colour grading and chroma key set on the ITHACA platform (0.6.0): { exposition, luminosite, contraste, saturation,
+      temperature, teinte, gamma, chromakey }, as saved by the platform viewer; null = neutral. */
+  get colorimetry() { return this._colorimetry || null; }
+  set colorimetry(c) {
+    this._colorimetry = c || null;
+    const u = c ? colorimetryUniforms(c) : null;
+    this.mesh.setColorimetry(u);
+    if (this.fadeMesh) this.fadeMesh.setColorimetry(u);
+  }
+
   get duration() { return (this._range[1] - this._range[0]) / this.fps; }
   get currentTime() { return this._time - this._range[0] / this.fps; }
   set currentTime(s) {
@@ -292,6 +303,7 @@ export class Ithaca4DGS extends THREE.Object3D {
     this.totalFrames = Number(d.frames) || d.sequences.reduce((a, x) => Math.max(a, (x.first || 0) + (x.frames || 0)), 0) || null;
     this._range = this.totalFrames ? [0, this.totalFrames] : [0, 0];
     this.index = { cadrage: d.framing || null, decalage_son: d.soundOffset || 0, titre: d.title || "" };
+    if (d.colorimetry) this.colorimetry = d.colorimetry;
     this.sequences = d.sequences.map((x) => ({ first: x.first ?? (d.sequences.length === 1 && !x.frames ? null : 0), frames: x.frames || null,
                                                url: x.url, range: null, trainFirst: x.trainFirst ?? x.first, trainFrames: x.trainFrames || 0 }));
     if (d.sounds && d.sounds.length) this._setupSoundUrls(d.sounds);
