@@ -586,8 +586,12 @@ export class Ithaca4DGS extends THREE.Object3D {
   /** Window of sequences kept loaded from k on, in playing order (looping), the first ones kept included. */
   _window(k) {
     const n = this.sequences.length, cap = Math.min(Math.max(1, this._capacity || 2), n), p = this._keptFirst(), r = [];
+    // paused (0.6.0, host timelines scrubbed back and forth): sequences on both sides of the one shown, nearest first
+    // (k, k + 1, k − 1, k + 2…), so that going back does not reload what was just left
+    const order = this.playing ? null : [...Array(n).keys()].map((i) => (i % 2 ? k + (i + 1) / 2 : k - i / 2)).filter((j) => j >= 0 && j < n);
     for (let i = 0; i < n && r.length < cap; i++) {
-      let j = k + i;
+      let j = order ? order[i] : k + i;
+      if (j === undefined) break;
       if (j >= n) { if (!this.loop) break; j %= n; }
       if (r.includes(j)) continue;
       let rest = 0;                                    // first ones kept not met yet
@@ -930,6 +934,10 @@ export class Ithaca4DGS extends THREE.Object3D {
 
     const cone = this._cone(renderer, camera);
     // held: sorted again at its last instant when the camera moves (immersive sessions: the device moves)
+    // 0.6.0: the sequence wanted is loaded but not sorted yet (a seek, or playback reaching a sequence not pre-sorted):
+    // sort IT first, at the time wanted — sorting only the held one kept the video on its held frame for ever
+    // (« Mes Montages » : moving the cursor did not move the performer, a video stayed « loading » with all its sequences)
+    if (held && e && e.kind === "seq" && e.state === "ready" && !e.order && !useJ) { this._sort(e, this._normalized(this._time), camera, cone); return; }
     if (held) { this._sort(held, heldT, camera, cone); return; }
     // sort what is drawn; within max(AHEAD_S, 4 sorts) of what comes next (junction, or the next sequence), alternate with
     // a pre-sort of it at its first frame (startUp: when it comes, in this loop; tUp: its own time then)
