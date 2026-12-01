@@ -27,6 +27,7 @@ const video = new Ithaca4DGS({ src, loop: true, autoplay: q.get("play") !== "0",
 scene.add(video);
 window.__etat = "load";
 window.__video = video;
+window.__camera = camera;
 video.addEventListener("ready", () => { window.__etat = "ready"; });
 video.addEventListener("error", (e) => { window.__etat = "error: " + e.error.message; });
 let frames = 0, t0 = 0;

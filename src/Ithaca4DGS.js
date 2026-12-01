@@ -108,6 +108,7 @@ export class Ithaca4DGS extends THREE.Object3D {
     this.ready = false;
     this.waiting = false;
     this._time = 0;
+    this._rate = 1;                     // playback speed (playbackRate, 0.6.0)
     this._fetch = fetchFn || ((...a) => fetch(...a));
     this._entries = new Map();          // sequence k, or junction "j" + a → entry (state, handle, sort data…)
     this._active = -1;
@@ -185,6 +186,13 @@ export class Ithaca4DGS extends THREE.Object3D {
     if (src) this.load(src, { frames, format }).catch((error) => { if (error?.name !== "AbortError") this._fail(error); });
   }
 
+  /** Playback speed (0.6.0): 1 = real time; 0.5 = slowed down by half, 2 = twice as fast. The sound follows. */
+  get playbackRate() { return this._rate; }
+  set playbackRate(r) {
+    this._rate = Math.max(0.0625, Math.min(16, Number(r) || 1));
+    if (this._sound) { this._sound.el.playbackRate = this._rate; this._syncSound(true); }
+  }
+
   get duration() { return (this._range[1] - this._range[0]) / this.fps; }
   get currentTime() { return this._time - this._range[0] / this.fps; }
   set currentTime(s) {
@@ -215,6 +223,9 @@ export class Ithaca4DGS extends THREE.Object3D {
     const name = String((src && src.name) || (typeof src === "string" ? src : "")).toLowerCase().replace(/[?#].*$/, "");
     const token = typeof src === "string" ? shareToken(src) : null;
     if (token) return this._loadShare(token);
+    // description (0.6.0): sequences already resolved by the host page (one signed link per sequence, as an ITHACA
+    // platform page gets them): { fps, frames, sequences: [{ first, frames, url, format?, trainFirst?, trainFrames? }], sounds? }
+    if (src && typeof src === "object" && Array.isArray(src.sequences) && !(src instanceof Blob)) return this._loadDescription(src);
     if (format === "4dgs" || (!format && is4dgs(src))) {
       await this._load4dgs(src);
     } else if (format === "manifest" || (!format && /\.json$/.test(name))) {
@@ -271,6 +282,21 @@ export class Ithaca4DGS extends THREE.Object3D {
     }
     this._setupZones();
     this.dispatchEvent({ type: "load", index: this.index, share: d });
+    await this._ensure(0);
+  }
+
+  /** Sequences described by the host page (0.6.0): same path as a share whose sequences are resolved. */
+  async _loadDescription(d) {
+    if (!d.sequences.length) throw new Error("This 4D video has no sequence to play.");
+    this.fps = Number(d.fps) || this.fps;
+    this.totalFrames = Number(d.frames) || d.sequences.reduce((a, x) => Math.max(a, (x.first || 0) + (x.frames || 0)), 0) || null;
+    this._range = this.totalFrames ? [0, this.totalFrames] : [0, 0];
+    this.index = { cadrage: d.framing || null, decalage_son: d.soundOffset || 0, titre: d.title || "" };
+    this.sequences = d.sequences.map((x) => ({ first: x.first ?? (d.sequences.length === 1 && !x.frames ? null : 0), frames: x.frames || null,
+                                               url: x.url, range: null, trainFirst: x.trainFirst ?? x.first, trainFrames: x.trainFrames || 0 }));
+    if (d.sounds && d.sounds.length) this._setupSoundUrls(d.sounds);
+    this._setupZones();
+    this.dispatchEvent({ type: "load", index: this.index });
     await this._ensure(0);
   }
 
@@ -835,7 +861,7 @@ export class Ithaca4DGS extends THREE.Object3D {
     } else {
       if (this.waiting) { this.waiting = false; this.dispatchEvent({ type: "playing" }); }
       if (this.playing && (this.ready || this._active === k)) {
-        this._advance(dt, now);
+        this._advance(dt * this._rate, now);
         const t0 = this._range[0] / this.fps, t1 = this._range[1] / this.fps;
         if (this._time >= t1) {
           if (this.loop) { this._time = t0 + ((this._time - t0) % (t1 - t0)); this._syncSound(true); }
@@ -1186,6 +1212,7 @@ export class Ithaca4DGS extends THREE.Object3D {
   _startSound(blob) {
     const el = new Audio(URL.createObjectURL(blob));
     el.preload = "auto";
+    el.playbackRate = this._rate;                  // speed set before the sound arrived (0.6.0)
     el.loop = false;
     let node = null;
     if (this.listener) {                           // spatial sound attached to the object

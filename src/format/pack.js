@@ -55,7 +55,11 @@ export function packHD(model, { direct = false, light = false } = {}) {
   const { comments } = parsePlyHeader(model.header);
   const { fields, count: n, data } = model, nf = fields.length;
   const at = Object.fromEntries(fields.map((f, i) => [f, i]));
+  // still 3D Gaussian Splatting scene (0.6.0): a standard 3DGS PLY (no time, no duration) is an HD model whose gaussians
+  // all sit at the middle of the video and last far longer than it: always visible, same textures, shader and sort
+  const still = !direct && !("time" in at) && !("log_duration" in at);
   for (const f of direct ? ["x", "y", "z", "f_dc_0", "opacity", "scale_lin_0", "rot_0", "time", "duration_lin", "win_0"]
+                        : still ? ["x", "y", "z", "f_dc_0", "opacity", "scale_0", "rot_0"]
                         : ["x", "y", "z", "f_dc_0", "opacity", "scale_0", "rot_0", "time", "log_duration"])
     if (!(f in at)) throw new Error(`Not an ITHACA HD model: field ${f} missing`);
   if ((comments.time_units || "normalized") !== "normalized") throw new Error("ITHACA HD model: normalized time expected");
@@ -96,9 +100,10 @@ export function packHD(model, { direct = false, light = false } = {}) {
 
   for (let i = 0; i < n; i++) {
     const o = i * nf, p = i * 4;
-    const x = data[o + ix], y = data[o + iy], z = data[o + iz], t = data[o + it];
+    const x = data[o + ix], y = data[o + iy], z = data[o + iz], t = still ? 0.5 : data[o + it];
     const vx = useVelocity ? data[o + iv0] : 0, vy = useVelocity ? data[o + iv1] : 0, vz = useVelocity ? data[o + iv2] : 0;
-    const dur = direct ? data[o + ild] : Math.max(Math.exp(data[o + ild]), minDuration);
+    // still scene: 60 000 normalized units, under the half-float limit (65 504), so the bell stays at 1 over [0, 1]
+    const dur = still ? 60000 : direct ? data[o + ild] : Math.max(Math.exp(data[o + ild]), minDuration);
     if (hasWindow) { wmin = Math.min(wmin, data[o + iw0]); wmax = Math.max(wmax, data[o + iw1]); }
     // frame f lasts until f + 1 (ITHACA rule: sequences meet 1 % of a frame before the next one's first frame, where
     // the player switches). Here each window also overlaps that switch point a little (0.5 % / 1 % of a frame) so that
@@ -141,7 +146,7 @@ export function packHD(model, { direct = false, light = false } = {}) {
   }
 
   return {
-    count: n, width: TEX_WIDTH, height: H, shScale: hasSH && !full ? shScale : 0, frames,
+    count: n, width: TEX_WIDTH, height: H, shScale: hasSH && !full ? shScale : 0, frames: still ? 1 : frames, still,
     shFull: full ? { heightF: HF, shDegree } : null,
     // frames of the video this sequence covers (null: the whole video)
     window: hasWindow && n > 0 && frames > 1
