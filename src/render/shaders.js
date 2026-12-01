@@ -225,3 +225,78 @@ void main() {
   outColor = vec4(vColor.rgb, a);
 }
 `;
+
+// ── shared sort of several videos (0.6.0, render/SplatComposite.js) ──────────────────────────────────────────────────
+// One draw for the gaussians of several Ithaca4DGS objects sorted together. The vertex shader is THIS one, rewritten:
+// the per-object uniforms become globals of the same names, read at the start of main() from a small texture of
+// per-slot values (slot = one sequence of one object, found from the global gaussian index); modelViewMatrix becomes
+// the slot's own; textures A and E are stored as raw uint bits (uintBitsToFloat: the same floats) so that the
+// composite can fill them on the GPU with WebGL2 core only (a float texture is not renderable without an extension);
+// E and F are addressed from the slot's own row ranges. Every formula below main()'s first line is untouched.
+export const COMPOSITE_SLOTS = 48;            // 16 objects × 3 sequences (shown, held, next)
+export const SLOT_TEXELS = 24;                // texels per slot in the slot texture (RGBA32F)
+
+const COMPOSITE_HEAD = /* glsl */ `uniform highp usampler2D uA;   // A as uint bits
+uniform usampler2D uB, uC, uD;
+uniform highp usampler2D uE;  // E as uint bits
+uniform usampler2D uF;
+uniform vec2 uViewport;
+uniform float uMaxAxis;
+uniform highp sampler2D uSlots;
+uniform int uBase[${COMPOSITE_SLOTS}];
+uniform int uSlotCount;
+// per-slot values, same names as the uniforms of a single object
+float uTime, uShScale, uOpacity, uTScale, uTCut;
+vec3 uCamPos, uBoxCenter, uBoxHalf, uCCGain, uCKC, uCKD;
+int uBoxMode, uTrigs, uShDeg, uCCOn, uCKOn, uCKBox;
+mat4 uToScene, uMV;
+vec4 uCCParam;
+vec2 uCKH, uCKS, uCKV, uSideW;
+int gBase, gE, gF;
+bool gOn;
+vec4 slotT(int s, int k) { return texelFetch(uSlots, ivec2(k, s), 0); }
+void loadSlot(int i) {
+  int s = 0;
+  for (int k = 1; k < ${COMPOSITE_SLOTS}; k++) { if (k >= uSlotCount || uBase[k] > i) break; s = k; }
+  vec4 t5 = slotT(s, 5);
+  gOn = t5.x > 0.5;
+  if (!gOn) return;
+  gBase = uBase[s];
+  uMV = mat4(slotT(s, 0), slotT(s, 1), slotT(s, 2), slotT(s, 3));
+  vec4 t4 = slotT(s, 4), t6 = slotT(s, 6), t7 = slotT(s, 7), t8 = slotT(s, 8);
+  uCamPos = t4.xyz; uTime = t4.w;
+  uTrigs = int(t5.y); uTScale = t5.z; uTCut = t5.w;
+  uShScale = t6.x; uShDeg = int(t6.y); uBoxMode = int(t6.z); uCCOn = int(t6.w);
+  uSideW = t7.xy; uOpacity = t7.z; uCKOn = int(t7.w);
+  uCKBox = int(t8.x); gE = int(t8.y); gF = int(t8.z);
+  if (uBoxMode != 0 || uCKBox != 0) {
+    uToScene = mat4(slotT(s, 9), slotT(s, 10), slotT(s, 11), slotT(s, 12));
+    uBoxCenter = slotT(s, 13).xyz; uBoxHalf = slotT(s, 14).xyz;
+  }
+  if (uCCOn == 1) { uCCGain = slotT(s, 15).xyz; uCCParam = slotT(s, 16); }
+  if (uCKOn == 1) {
+    vec4 h = slotT(s, 17), v = slotT(s, 18);
+    uCKH = h.xy; uCKS = h.zw; uCKV = v.xy; uCKC = slotT(s, 19).xyz; uCKD = slotT(s, 20).xyz;
+  }
+}
+`;
+
+function rewrite(src, from, to, count = 1) {
+  const n = src.split(from).length - 1;
+  if (n !== count) throw new Error(`composite shader: "${from}" found ${n} times, ${count} expected`);
+  return src.split(from).join(to);
+}
+
+/** Vertex shader of the composite (render/SplatComposite.js), built from the single-object one. */
+export function compositeVertexShader() {
+  let s = vertexShader;
+  const a = s.indexOf("uniform highp sampler2D uA;"), b = s.indexOf("\nin float splatIndex;");
+  if (a < 0 || b < a) throw new Error("composite shader: uniform block not found");
+  s = s.slice(0, a) + COMPOSITE_HEAD + s.slice(b + 1);
+  s = rewrite(s, "return texelFetch(uE, tex(i * 6 + k), 0);", "return uintBitsToFloat(texelFetch(uE, tex(gE + (i - gBase) * 6 + k), 0));");
+  s = rewrite(s, "texelFetch(uF, tex(i * 6 + (h >> 3)), 0);", "texelFetch(uF, tex(gF + (i - gBase) * 6 + (h >> 3)), 0);");
+  s = rewrite(s, "vec4 a = texelFetch(uA, uv, 0);", "vec4 a = uintBitsToFloat(texelFetch(uA, uv, 0));");
+  s = rewrite(s, "  int i = int(splatIndex);\n", "  int i = int(splatIndex);\n  loadSlot(i);\n  if (!gOn) { cull(); return; }\n");
+  s = rewrite(s, "modelViewMatrix", "uMV", 3);
+  return s;
+}

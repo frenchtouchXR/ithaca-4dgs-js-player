@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.0 — in progress
+
+### Shared sort of several videos (`SplatComposite`, 2026-12-02)
+- New export `SplatComposite`: videos added with `addMember()` are sorted together (one counting sort over the gaussians
+  of all of them, each with its own matrix and time) and drawn in one draw call: right order between objects that
+  interpenetrate, from any viewpoint. Each video keeps its streaming, window of sequences, memory budget, time, sound,
+  transform, framing box and colour grading.
+- The composite keeps its own textures (same layout); the sequence each video shows, and the next one sorted ahead, are
+  copied there on the GPU when they change (WebGL2 core: float data copied as raw bits, no extension needed). One vertex
+  shader, built from the single-video one (formulas untouched), reads the values of each video per slot.
+- Each video's sort worker computes depths of its sequences (in parallel, helpers included); the composite's worker
+  merges them. A video whose view and time did not change keeps its depths (a still scene while a performer plays).
+- The textures of a video of one sequence (still 3DGS scene) are released once copied (`releaseSingle`, default true).
+- Sort worker: new messages `depths` and `merge`; sorts arriving during one wait in a queue instead of failing.
+- A video outside a composite: unchanged (same pixels).
+
 ## 0.5.0 — 2026-11-28
 
 Ported from the ITHACA site viewer (version 20261127h, same engine at the origin, MIT). **No change needed in existing

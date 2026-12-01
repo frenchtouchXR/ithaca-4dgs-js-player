@@ -14,7 +14,7 @@ import { textureJob, uploadJobs, release } from "./gpuTextures.js";
 const QUAD = new Float32Array([-2, -2, 0, 2, -2, 0, 2, 2, 0, -2, 2, 0]);
 
 /** Quad geometry with a per-instance splat index of `capacity` entries (0: none yet). */
-function quadGeometry(capacity) {
+export function quadGeometry(capacity) {
   const g = new THREE.InstancedBufferGeometry();
   g.setAttribute("position", new THREE.BufferAttribute(QUAD, 3));
   g.setIndex([0, 1, 2, 0, 2, 3]);

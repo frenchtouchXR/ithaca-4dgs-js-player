@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>SplatComposite test</title>
+<!-- Shared sort of several videos (0.6.0, render/SplatComposite.js): test page, local data only.
+     ?scene=fusion : two copies of a 3DGS PLY, the second with a known transform, against the same two merged into ONE PLY
+                     (mode=single: the merged PLY as one object; mode=group: the two copies in one composite; mode=separate:
+                     the two copies as two objects, as before). Data: fusion=/d/fusion.ply, a=/d/A0.ply, transfo=/d/transfo.json
+     ?scene=perso  : a 4D video (perso=manifest), a flat opaque board (board=) placed half across it, a 3DGS set (decor=);
+                     view=front (board in front of the performer) / back (performer in front of the board).
+     ?perf=1&post=URL : orbit + playback, measures (frames per second, sort time) POSTed to URL every 2 s. -->
+<style>html,body{margin:0;height:100%;background:#202124;overflow:hidden}canvas{display:block}</style>
+<script type="importmap">{ "imports": { "three": "../node_modules/three/build/three.module.js" } }</script>
+</head><body>
+<script type="module">
+import * as THREE from "three";
+import { Ithaca4DGS, SplatComposite } from "../src/index.js";
+const q = new URLSearchParams(location.search);
+const mode = q.get("mode") || "group", sceneName = q.get("scene") || "fusion", perf = q.get("perf") === "1";
+const W = Number(q.get("w")) || 640, H = Number(q.get("h")) || 480;
+const renderer = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true, powerPreference: "high-performance" });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H);
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x202124);
+const camera = new THREE.PerspectiveCamera(50, W / H, 0.05, 2000);
+const group = mode === "group" ? new SplatComposite() : null;
+if (group) scene.add(group);
+const vids = [];
+function add(src, opts = {}) {
+  const g = new THREE.Group(); g.matrixAutoUpdate = false; scene.add(g);
+  const v = new Ithaca4DGS({ src, autoplay: false, loop: !!opts.loop, ...opts });
+  g.add(v);
+  if (group) group.addMember(v);
+  vids.push(v);
+  return { g, v };
+}
+window.__etat = "load"; window.__group = group; window.__vids = vids; window.__camera = camera;
+const framed = (v) => new Promise((ok) => { const f = () => (v._framed ? ok() : setTimeout(f, 50)); f(); });
+const ready = (v) => new Promise((ok, ko) => { if (v.ready) ok(); v.addEventListener("ready", ok); v.addEventListener("error", (e) => ko(e.error)); });
+const look = (p, c) => { camera.position.copy(p); camera.lookAt(c); camera.updateMatrixWorld(); };
+let orbit = null;
+const sync = q.get("sync") === "1", px = new Uint8Array(4);
+// measures (perf=1): frames per second, frame time, sort duration, POSTed
+let frames = 0, t0 = performance.now(), ang = 0, last = performance.now();
+const dts = [];
+window.__fps = () => { const r = frames / ((performance.now() - t0) / 1000); frames = 0; t0 = performance.now(); return r; };
+renderer.setAnimationLoop(() => {
+  const now = performance.now();
+  dts.push(now - last); last = now;
+  if (perf && orbit && window.__etat === "ready") {
+    ang += 0.004;
+    look(new THREE.Vector3(orbit.c.x + orbit.r * Math.sin(ang), orbit.y, orbit.c.z + orbit.r * Math.cos(ang)), orbit.c);
+  }
+  renderer.render(scene, camera);
+  if (sync) { const gl = renderer.getContext(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }   // GPU done: real frame time
+  frames++;
+});
+
+if (sceneName === "fusion") {
+  const T = await (await fetch(q.get("transfo") || "/d/transfo.json")).json();
+  // the merged PLY is always decoded (its framing places the copies exactly where its two halves are)
+  const ref = new Ithaca4DGS({ src: q.get("fusion") || "/d/fusion.ply", autoplay: false, loop: false });
+  let A = null, B = null;
+  if (mode === "single") { const g = new THREE.Group(); scene.add(g); g.add(ref); vids.push(ref); }
+  else { A = add(q.get("a") || "/d/A0.ply"); B = add(q.get("a") || "/d/A0.ply"); }
+  await framed(ref);
+  if (A) {
+    await Promise.all([framed(A.v), framed(B.v)]);
+    ref.stage.updateMatrix();
+    const Rz = ref.stage.matrix, Rzi = Rz.clone().invert(), FM = ref.framing.matrix;
+    const Tm = new THREE.Matrix4().compose(new THREE.Vector3(...T.t), new THREE.Quaternion(T.q[1], T.q[2], T.q[3], T.q[0]), new THREE.Vector3(T.s, T.s, T.s));
+    // P·Rz·F_A·x = Rz·F_M·x  and  P·Rz·F_B·y = Rz·F_M·T·y
+    A.g.matrix.copy(Rz).multiply(FM).multiply(A.v.framing.matrix.clone().invert()).multiply(Rzi);
+    B.g.matrix.copy(Rz).multiply(FM).multiply(Tm).multiply(B.v.framing.matrix.clone().invert()).multiply(Rzi);
+    A.g.matrixWorldNeedsUpdate = B.g.matrixWorldNeedsUpdate = true;
+  }
+  const sp = ref.boundingSphere(), c = sp.center, r = sp.radius;
+  const view = q.get("view") || "0";
+  const P = { 0: [0.15, 0.35, 1.15], 1: [-0.9, 0.25, 0.5], 2: [0.05, 0.02, 0.12], 3: [0.5, -0.2, -0.2] }[view];
+  look(new THREE.Vector3(c.x + P[0] * r, c.y + P[1] * r, c.z + P[2] * r), c);
+  orbit = { c, r: r * 1.1, y: c.y + 0.3 * r };
+} else {
+  const perso = add(q.get("perso") || "/s19749/manifest.json", { loop: perf });
+  await framed(perso.v);
+  perso.g.matrix.identity(); perso.g.matrixWorldNeedsUpdate = true;
+  const sp = perso.v.boundingSphere(), c = sp.center, r = sp.radius;
+  if (q.get("board") !== "0") {
+    const b = add(q.get("board") || "/d/panneau.ply");
+    await framed(b.v);
+    // board 1.1 r wide, 0.5 r in front of the performer (+z, its face), shifted to cover its right half
+    const s = 1.1 * r;
+    if (q.get("cross") === "1")              // board THROUGH the performer, turned 60°: half in front of it, half behind
+      b.g.matrix.compose(new THREE.Vector3(c.x, c.y, c.z), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 3), new THREE.Vector3(1.6 * s, 1.6 * s, 1.6 * s));
+    else b.g.matrix.compose(new THREE.Vector3(c.x + 0.45 * r, c.y, c.z + 0.5 * r), new THREE.Quaternion(), new THREE.Vector3(s, s, s));
+    if (q.get("old") === "1") b.g.renderOrder = -10;   // former « Mes Montages » rule: 3DGS sets drawn first
+    b.g.matrixWorldNeedsUpdate = true;
+  }
+  if (q.get("decor")) {
+    const d = add(q.get("decor"));
+    await framed(d.v);
+    const ds = Number(q.get("dscale")) || 0.1;
+    d.g.matrix.compose(new THREE.Vector3(c.x, c.y, c.z), new THREE.Quaternion(), new THREE.Vector3(ds, ds, ds));
+    d.g.matrixWorldNeedsUpdate = true;
+  }
+  const view = q.get("view") || "front";
+  const P = { front: [0.25, 0.15, 3.2], back: [-0.25, 0.15, -3.2], side: [3.2, 0.3, 0.6] }[view];
+  look(new THREE.Vector3(c.x + P[0] * r, c.y + P[1] * r, c.z + P[2] * r), c);
+  orbit = { c, r: 3.2 * r, y: c.y + 0.15 * r };
+  window.__perso = perso.v;
+  if (q.get("hideperso") === "1") perso.g.visible = false;      // board / decor alone (masks)
+}
+const t = Number(q.get("t") || 1);
+for (const v of vids) if (v.sequences.length > 1 || v.totalFrames > 1) v.currentTime = t;
+try { await Promise.all(vids.map(ready)); } catch (e) { window.__etat = "error: " + e.message; }
+if (window.__etat === "load") window.__etat = "ready";
+if (perf) for (const v of vids) v.play();
+
+if (perf && q.get("post")) {
+  const start = performance.now();
+  setInterval(() => {
+    const d = dts.splice(0), m = d.length ? d.reduce((a, b) => a + b, 0) / d.length : 0, s = [...d].sort((a, b) => a - b);
+    const sort = group ? group.stats.sortMs : Math.max(...vids.map((v) => v.stats.sortMs));
+    fetch(q.get("post"), { method: "POST", body: JSON.stringify({
+      mode, label: q.get("label") || "", t: (performance.now() - start) / 1000, fps: d.length ? 1000 / m : 0, p95: s[Math.floor(0.95 * (s.length - 1))] || 0,
+      sortMs: sort, sorts: group ? group.stats.sortsPerSecond : vids.map((v) => v.stats.sortsPerSecond), gaussiansDrawn: group ? group.geometry.instanceCount : vids.reduce((a, v) => a + v.mesh.geometry.instanceCount, 0),
+      textureMB: group ? group.stats.textureMB : 0, groupStats: group ? group.stats : null, renderer: renderer.getContext().getParameter(renderer.getContext().VERSION),
+      gpu: (() => { const gl = renderer.getContext(), e = gl.getExtension("WEBGL_debug_renderer_info"); return e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : ""; })() }) }).catch(() => {});
+  }, 2000);
+}
+</script></body></html>

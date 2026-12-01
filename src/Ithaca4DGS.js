@@ -150,6 +150,8 @@ export class Ithaca4DGS extends THREE.Object3D {
     this._msPerMB = this._mobile ? 0.4 : 0.1;       // measured cost of the GPU upload (moving average)
     this._frameDur = 1 / 60;
     this._gapDur = 1 / 60;              // real duration between two frames (uncapped, sound cut threshold)
+    this._group = null;                 // SplatComposite drawing this video with others (shared sort, 0.6.0)
+    this._wish = null;                  // … and the sequences it wants sorted there: { list: [{ e, t }], cone }
 
     // ITHACA renders are in the OpenCV frame (x right, y down, z forward); the framed scene has its floor at y = 0.
     // three.js is y up: a 180° rotation about Z (a true rotation, no mirror) stands the video up, its front towards +z
@@ -816,7 +818,7 @@ export class Ithaca4DGS extends THREE.Object3D {
   // sequence switch the new textures were drawn with the previous sequence's indices (one broken frame).
   updateMatrixWorld(force) {
     super.updateMatrixWorld(force);
-    if (this._renderer) this._update(this._renderer, this._camera);
+    if (this._renderer && !this._group) this._update(this._renderer, this._camera);   // in a composite: ticked by it
   }
 
   _update(renderer, camera) {
@@ -930,6 +932,7 @@ export class Ithaca4DGS extends THREE.Object3D {
     this.mesh.setFade(1);
     if (held && this.playing) { this.stats.heldFrames++; this._heldAt = now; }
     this._syncSound(false);
+    if (this._group) { this._groupWish(renderer, camera, shown, held, e, useJ, zone, k, frame, t); return; }
     if (this._sorting) return;
 
     const cone = this._cone(renderer, camera);
@@ -956,6 +959,47 @@ export class Ithaca4DGS extends THREE.Object3D {
     if (shown && this._sort(shown, t, camera, cone)) return;
     if (pre && this._sort(up, this._normalized(tUp), camera, cone)) return;
     this._req++;
+  }
+
+  /** In a composite (render/SplatComposite.js, 0.6.0): the sequences this video wants in the shared sort, with the same
+      rules as its own sorts — what is drawn now (kept until what replaces it is sorted), the sequence wanted (a seek, or
+      playback reaching a sequence not sorted yet), and within max(AHEAD_S, 4 sorts) of the next one, that one at its
+      first frame (drawn only from its turn on: no wait at the switch). The composite sorts them with the others. */
+  _groupWish(renderer, camera, shown, held, e, useJ, zone, k, frame, t) {
+    const list = [], n = this.sequences.length;
+    const add = (x, tx, up = false) => { if (x && x.state === "ready" && x.handle && !list.some((w) => w.e === x)) list.push({ e: x, t: tx, up }); };
+    const cur = this.mesh.current;
+    if (cur) for (const x of this._entries.values()) if (x.handle === cur) add(x, t);
+    if (held && e && e.kind === "seq" && e.state === "ready" && !e.order && !useJ) add(e, this._normalized(this._time));
+    else add(held || shown, t);
+    let up = null, startUp = 0, tUp = 0;
+    const next = k + 1 < n ? k + 1 : this.loop && n > 1 ? 0 : -1;
+    if (useJ) { up = this._entries.get(zone.a + 1); startUp = tUp = (zone.end + 1) / this.fps; }
+    else {
+      const zn = this._zones.find((z) => z.a === k && Math.floor(frame) < z.start), Jn = zn ? this._entries.get("j" + k) : null;
+      if (Jn && Jn.state === "ready") { up = Jn; startUp = tUp = zn.start / this.fps; }
+      else if (next > k) { up = this._entries.get(next); startUp = tUp = this.sequences[next].first / this.fps; }
+      else if (next === 0) { up = this._entries.get(0); startUp = this._range[1] / this.fps; tUp = this._range[0] / this.fps; }
+    }
+    // once in the shared order it stays there (no in-and-out on the threshold, which follows the sort duration)
+    // 0.5 s ahead (not AHEAD_S): every shared sort refreshes it, and until its turn its gaussians are in the order but not
+    // drawn (vertex work for nothing)
+    if (!held && up && up !== shown && up.state === "ready" && (up.order || startUp - this._time < Math.max(0.5, 4 * this._sortDur)))
+      add(up, this._normalized(tUp), true);
+    this._wish = { list, cone: this._cone(renderer, camera) };
+  }
+
+  /** Leaving a composite: drawn by its own mesh again, every sequence sorted again by itself; sequences whose textures
+      the composite had released (single sequence, see SplatComposite) are loaded again. */
+  _groupLeave() {
+    this._group = null;
+    this._wish = null;
+    this.mesh.visible = true;
+    for (const [k, x] of [...this._entries]) {
+      x.order = false; x.sortView = null;
+      if (x.handle && x.handle.groupOnly) { this._release(x); this._entries.delete(k); if (this.mesh.current === x.handle) this.mesh.useData(null); }
+    }
+    this._active = -1;
   }
 
   /** Autoplay start rule (0.5.0, startWhen): "first": as soon as the first sequence is on screen; "full": once the window
@@ -1083,6 +1127,7 @@ export class Ithaca4DGS extends THREE.Object3D {
   }
 
   _onSorted(data) {
+    if (data.type === "depths") { if (this._group) this._group._onDepths(this, data); return; }   // shared sort (0.6.0)
     const s = this._sorting;
     if (!s || data.req !== s.req) return;             // answer of a sort cancelled meanwhile
     this._sorting = null;
@@ -1276,6 +1321,7 @@ export class Ithaca4DGS extends THREE.Object3D {
 
   dispose() {
     this._disposed = true;
+    if (this._group) this._group.removeMember(this);
     this._abort.abort();
     this.pause();
     this._evict(new Set());

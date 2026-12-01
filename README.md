@@ -241,6 +241,14 @@ events above, prefixed).
 ## Other exports
 
 - `SplatMesh` — the WebGL2 renderer alone (one packed sequence on the GPU), for custom players
+- `SplatComposite` (0.6.0) — several videos (4D videos and still 3DGS scenes) sorted **together** and drawn in one draw
+  call, so that objects that interpenetrate (a performer inside a scene, two performers crossing) blend in the right
+  order from any viewpoint. `const g = new SplatComposite(); scene.add(g); g.addMember(videoA); g.addMember(videoB);`
+  (up to 16 videos, anywhere in the scene graph; each keeps its own loading, time, transform and colour grading;
+  `g.removeMember(v)`, `g.dispose()`, `g.stats`). A video that is not in a composite is drawn exactly as before.
+  Costs: the sequences shown exist twice on the GPU (`g.stats.textureMB`; the textures of a still 3DGS scene are released
+  once copied), and a 4D video mixed with a large 3DGS scene draws ≈ 20 % slower than the two drawn apart (one draw
+  for both kinds of gaussians). Test page: `test/composite.html`.
 - `TurntableControls` — level turntable camera (orbit, pan, zoom, WASD flight), used by the example page
 - `open4dgs(url, { signal, fetchFn })` — `.4dgs` index reader; `is4dgs(src)` — a `.4dgs` address or file
 
